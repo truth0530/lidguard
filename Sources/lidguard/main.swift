@@ -20,7 +20,10 @@ private let legacyPidPath = "/tmp/lidguard_watchdog.pid"
 private let legacyStopPath = "/tmp/lidguard_stop"
 private let lastUpdateCheckKey = "lastUpdateCheck"
 private let acOnlyKey = "acOnly"
-private let keepDisplayOnKey = "keepDisplayOn"
+// Just wide enough for the time buttons; no empty gap left of "끔".
+private let windowWidth: CGFloat = 400
+private let keepDisplayOnKey = "keepDisplayOn"  // lid-open mode
+private let keepDisplayOnClosedKey = "keepDisplayOnClosed"  // lid-closed mode
 private let updateCheckInterval: TimeInterval = 24 * 60 * 60
 
 private let closedDurations: [Int] = [0, 15 * 60, 30 * 60, 60 * 60, 2 * 60 * 60, 4 * 60 * 60]
@@ -143,7 +146,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var closedAccent: NSView?
     var openAccent: NSView?
     var closedHint: NSTextField?
-    var closedNote: NSTextField?
     var closedLiveNote: NSTextField?
     var openHint: NSTextField?
     var closedBadge: NSTextField?
@@ -153,15 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var closedSeg: NSSegmentedControl?
     var openSeg: NSSegmentedControl?
     var acOnlyCheck: NSButton?
-    private var keepDisplayOnCheck: NSButton?
+    private var keepDisplayOnCheck: NSButton?  // lid-open mode
+    private var keepDisplayOnClosedCheck: NSButton?  // lid-closed mode
+    private var mirrorButton: NSButton?
     var batteryItem: NSTextField?
     var batteryDot: NSTextField?
     var thermalItem: NSTextField?
     var cpuItem: NSTextField?
     var memoryItem: NSTextField?
     private let monitor = SystemMonitor()
-    var startBtn: NSButton?
-    var stopBtn: NSButton?
+    // One button: "시작" when idle, "해제" while a session runs (or sleep is still blocked).
+    var sessionBtn: NSButton?
     var errorLabel: NSTextField?
     var timer: Timer?
     /// Closed-lid timer: root watchdog owns `pmset disablesleep`.
@@ -194,12 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var isSessionActive: Bool { closedRunning || openRunning }
 
-    /// Unlimited closed mode, or an open-only session, is waiting for power.
+    /// Unlimited closed mode is waiting for power ("전원 연결 시만" is a closed-lid option).
     /// A timed closed-lid session stays armed on battery so the hotspot survives.
     private var pausedForBattery: Bool {
-        guard isSessionActive, sessionACOnly, !onACPower() else { return false }
-        if closedRunning, !closedUnlimited { return false }
-        return true
+        closedRunning && closedUnlimited && sessionACOnly && !onACPower()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -223,6 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowVisibilityChanged),
             name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        // Monitor plugged in or unplugged: re-check whether mirroring is available.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        Mirroring.observeChanges { [weak self] in self?.updateMirrorButton() }
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -265,12 +272,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func buildUI() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 456, height: 300),
+            contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: 300),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "잠자기 방지"
+        window.title = "lidguard 잠자기 방지"
+        // Version at the right end of the title bar, lighter than the title.
+        let versionLabel = NSTextField(labelWithString: "v\(currentAppVersion())")
+        versionLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .light)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.sizeToFit()
+        let versionBox = NSView(frame: NSRect(x: 0, y: 0, width: versionLabel.frame.width + 14, height: 28))
+        versionLabel.setFrameOrigin(NSPoint(x: 0, y: (28 - versionLabel.frame.height) / 2))
+        versionBox.addSubview(versionLabel)
+        let versionAccessory = NSTitlebarAccessoryViewController()
+        versionAccessory.view = versionBox
+        versionAccessory.layoutAttribute = .trailing
+        window.addTitlebarAccessoryViewController(versionAccessory)
         window.isReleasedWhenClosed = true
         window.center()
         self.window = window
@@ -293,13 +312,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mark.isHidden = true
             return mark
         }
-        func headerRow(accent: NSView, title: NSTextField, badge: NSTextField) -> NSStackView {
+        func headerRow(accent: NSView, title: NSTextField, badge: NSTextField, trailing: [NSView]) -> NSStackView {
             // Title pinned left; an explicit spacer absorbs the free width so the
             // title never drifts when the badge or font size changes.
             let fill = NSView()
             fill.setContentHuggingPriority(.defaultLow, for: .horizontal)
             fill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let row = NSStackView(views: [accent, title, fill, badge])
+            // The mode's own option (checkbox) sits at the far right of its header.
+            let row = NSStackView(views: [accent, title, fill, badge] + trailing)
             row.orientation = .horizontal
             row.alignment = .centerY
             row.spacing = 8
@@ -311,8 +331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return row
         }
         func section(title: NSTextField, badge: NSTextField, remain: NSTextField,
-                     seg: NSSegmentedControl, accent: NSView) -> NSStackView {
-            let stack = NSStackView(views: [headerRow(accent: accent, title: title, badge: badge), remain, seg])
+                     seg: NSSegmentedControl, accent: NSView, trailing: [NSView]) -> NSStackView {
+            let stack = NSStackView(views: [headerRow(accent: accent, title: title, badge: badge, trailing: trailing), remain, seg])
             stack.orientation = .vertical
             stack.alignment = .width
             stack.spacing = 8
@@ -320,6 +340,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return stack
         }
 
+        let startsACOnly = UserDefaults.standard.bool(forKey: acOnlyKey)
+        // Each mode's own option, at the right end of that mode's header.
+        // "전원 연결 시만" belongs to the closed-lid mode; locked (disabled) during a session.
+        let acOnly = NSButton(checkboxWithTitle: "전원 연결 시만", target: self, action: #selector(acOnlyChanged))
+        acOnly.controlSize = .small
+        acOnly.font = NSFont.systemFont(ofSize: 11)
+        acOnly.state = startsACOnly ? .on : .off
+        acOnly.toolTip = "뚜껑을 닫아도 켜 두기에만 적용됩니다. 시간을 정한 닫힘 유지는 배터리에서도 유지되고, 무한만 전원이 빠지면 멈춥니다. 켜면 6시간 대신 무한을 고를 수 있습니다."
+        acOnly.setContentHuggingPriority(.required, for: .horizontal)
+        acOnly.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.acOnlyCheck = acOnly
+        // "화면도 켜 두기" belongs to the lid-open mode.
+        let keepDisplayOn = NSButton(checkboxWithTitle: "화면도 켜 두기", target: self,
+                                     action: #selector(keepDisplayOnChanged))
+        keepDisplayOn.controlSize = .small
+        keepDisplayOn.font = NSFont.systemFont(ofSize: 11)
+        keepDisplayOn.state = UserDefaults.standard.bool(forKey: keepDisplayOnKey) ? .on : .off
+        keepDisplayOn.toolTip = "뚜껑이 열렸을 때만 켜 두기에 적용됩니다. 화면이 저절로 꺼지지 않게 합니다. 배터리가 빨리 닳습니다."
+        keepDisplayOn.setContentHuggingPriority(.required, for: .horizontal)
+        keepDisplayOn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.keepDisplayOnCheck = keepDisplayOn
+        // Lid-closed copy: keeps the screen on with the lid shut (Mac in a bag, an agent
+        // still driving KakaoTalk on screen). Starts from the old shared setting.
+        let closedDisplayDefault = UserDefaults.standard.object(forKey: keepDisplayOnClosedKey) as? Bool
+            ?? UserDefaults.standard.bool(forKey: keepDisplayOnKey)
+        let keepDisplayOnClosed = NSButton(checkboxWithTitle: "화면도 켜 두기", target: self,
+                                           action: #selector(keepDisplayOnChanged))
+        keepDisplayOnClosed.controlSize = .small
+        keepDisplayOnClosed.font = NSFont.systemFont(ofSize: 11)
+        keepDisplayOnClosed.state = closedDisplayDefault ? .on : .off
+        keepDisplayOnClosed.toolTip = "뚜껑을 닫아도 켜 두기에 적용됩니다. 뚜껑을 닫아도 화면이 저절로 꺼지지 않게 합니다. 배터리가 빨리 닳습니다."
+        keepDisplayOnClosed.setContentHuggingPriority(.required, for: .horizontal)
+        keepDisplayOnClosed.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.keepDisplayOnClosedCheck = keepDisplayOnClosed
         let closedAccent = accentMark()
         self.closedAccent = closedAccent
         let closedHint = label("뚜껑을 닫아도 켜 두기", size: 13, weight: .medium)
@@ -333,7 +387,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closedRemain.textColor = .labelColor
         closedRemain.isHidden = true
         self.closedRemain = closedRemain
-        let startsACOnly = UserDefaults.standard.bool(forKey: acOnlyKey)
         let closedSeg = NSSegmentedControl(labels: closedLabels + [startsACOnly ? closedUnlimitedLabel : closedLongLabel],
                                            trackingMode: .selectOne, target: nil, action: nil)
         closedSeg.segmentStyle = .capsule
@@ -341,9 +394,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closedSeg.selectedSegment = 3
         closedSeg.setContentHuggingPriority(.defaultLow, for: .horizontal)
         self.closedSeg = closedSeg
-        let closedNote = label("화면 자동꺼짐도 함께 막힙니다", size: 11, weight: .regular)
-        closedNote.textColor = .secondaryLabelColor
-        self.closedNote = closedNote
         let closedLiveNote = label("타이머가 끝나거나 과열되면 잠자기로 돌아갑니다.", size: 11, weight: .regular)
         closedLiveNote.textColor = .secondaryLabelColor
         closedLiveNote.lineBreakMode = .byWordWrapping
@@ -351,8 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closedLiveNote.isHidden = true
         self.closedLiveNote = closedLiveNote
         let closedCard = section(title: closedHint, badge: closedBadge, remain: closedRemain,
-                                 seg: closedSeg, accent: closedAccent)
-        closedCard.addArrangedSubview(closedNote)
+                                 seg: closedSeg, accent: closedAccent, trailing: [acOnly, keepDisplayOnClosed])
         closedCard.addArrangedSubview(closedLiveNote)
         self.closedCard = closedCard
 
@@ -375,28 +424,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openSeg.selectedSegment = 0
         self.openSeg = openSeg
         let openCard = section(title: openHint, badge: openBadge, remain: openRemain,
-                               seg: openSeg, accent: openAccent)
+                               seg: openSeg, accent: openAccent, trailing: [keepDisplayOn])
         self.openCard = openCard
 
-        // Its own row above both sections, right-aligned. Stays visible (disabled)
-        // during a session so the layout never shifts.
-        let acOnly = NSButton(checkboxWithTitle: "전원 연결 시만", target: self, action: #selector(acOnlyChanged))
-        acOnly.controlSize = .small
-        acOnly.font = NSFont.systemFont(ofSize: 11)
-        acOnly.state = startsACOnly ? .on : .off
-        acOnly.toolTip = "시간을 정한 닫힘 유지는 배터리에서도 유지됩니다. 무한만 전원이 빠지면 멈춥니다. 켜면 6시간 대신 무한을 고를 수 있습니다."
-        acOnly.setContentHuggingPriority(.required, for: .horizontal)
-        acOnly.setContentCompressionResistancePriority(.required, for: .horizontal)
-        self.acOnlyCheck = acOnly
-        let keepDisplayOn = NSButton(checkboxWithTitle: "화면 꺼짐 방지", target: self,
-                                     action: #selector(keepDisplayOnChanged))
-        keepDisplayOn.controlSize = .small
-        keepDisplayOn.font = NSFont.systemFont(ofSize: 11)
-        keepDisplayOn.state = UserDefaults.standard.bool(forKey: keepDisplayOnKey) ? .on : .off
-        keepDisplayOn.toolTip = "‘전원 연결 시만’을 켜면 배터리에서 멈춥니다. 화면을 켜 두면 배터리가 빨리 닳습니다."
-        keepDisplayOn.setContentHuggingPriority(.required, for: .horizontal)
-        keepDisplayOn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        self.keepDisplayOnCheck = keepDisplayOn
+        // Mirroring toggle, left of the start button. Usable during a session; greyed out with one monitor.
+        let mirror = NSButton(title: "미러링 켜기", target: self, action: #selector(mirrorPressed))
+        mirror.bezelStyle = .rounded
+        mirror.controlSize = .small
+        mirror.font = NSFont.systemFont(ofSize: 11)
+        mirror.focusRingType = .none
+        mirror.refusesFirstResponder = true
+        mirror.setContentHuggingPriority(.required, for: .horizontal)
+        mirror.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        mirror.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.mirrorButton = mirror
+        updateMirrorButton()
         // Status line on the left of the same row. Each item opens the macOS tool
         // that has the details, so this app keeps no lists, graphs or history.
         func statusItem(_ tip: String, _ action: @escaping () -> Void) -> LinkLabel {
@@ -431,10 +473,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.setClippingResistancePriority(.defaultLow, for: .horizontal)
         status.setHuggingPriority(.defaultLow, for: .horizontal)
 
+        let session = NSButton(title: "시작", target: self, action: #selector(sessionPressed))
+        session.bezelStyle = .rounded
+        session.setButtonType(.momentaryPushIn)
+        session.keyEquivalent = "\r"
+        session.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        session.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.sessionBtn = session
+
         let topFill = NSView()
         topFill.setContentHuggingPriority(.defaultLow, for: .horizontal)
         topFill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let topBar = NSStackView(views: [topFill, keepDisplayOn, acOnly])
+        let topBar = NSStackView(views: [topFill, mirror, session])
         topBar.orientation = .horizontal
         topBar.alignment = .centerY
         topBar.spacing = 12
@@ -442,29 +492,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let rule = NSBox()
         rule.boxType = .separator
         rule.translatesAutoresizingMaskIntoConstraints = false
-
-        let start = NSButton(title: "시작", target: self, action: #selector(startPressed))
-        start.bezelStyle = .rounded
-        start.setButtonType(.momentaryPushIn)
-        start.keyEquivalent = "\r"
-        start.widthAnchor.constraint(equalToConstant: 84).isActive = true
-        self.startBtn = start
-        let stop = NSButton(title: "해제", target: self, action: #selector(stopPressed))
-        stop.bezelStyle = .rounded
-        stop.widthAnchor.constraint(equalToConstant: 84).isActive = true
-        self.stopBtn = stop
-        // Version at the right end of the button row, so it is clear which copy is running.
-        let version = NSTextField(labelWithString: "v\(currentAppVersion())")
-        version.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        version.textColor = .tertiaryLabelColor
-        version.alignment = .right
-        version.setContentHuggingPriority(.required, for: .horizontal)
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttons = NSStackView(views: [start, stop, spacer, version])
-        buttons.orientation = .horizontal
-        buttons.alignment = .centerY
-        buttons.spacing = 10
 
         let errorLabel = label("", size: 11, weight: .regular)
         errorLabel.textColor = .systemRed
@@ -474,20 +501,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.errorLabel = errorLabel
 
         // Status line sits at the very bottom, under the status message.
-        let root = NSStackView(views: [topBar, closedCard, rule, openCard, buttons, errorLabel, status])
+        let root = NSStackView(views: [topBar, closedCard, rule, openCard, errorLabel, status])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 16
         root.setCustomSpacing(6, after: topBar)
         root.setCustomSpacing(20, after: openCard)
-        root.setCustomSpacing(8, after: buttons)
         root.setCustomSpacing(8, after: errorLabel)
         root.edgeInsets = NSEdgeInsets(top: 10, left: 22, bottom: 14, right: 22)
         root.translatesAutoresizingMaskIntoConstraints = false
         closedCard.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -44).isActive = true
         openCard.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         rule.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
-        buttons.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         errorLabel.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         topBar.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
 
@@ -511,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let window, let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
         var size = content.fittingSize
-        size.width = 456
+        size.width = windowWidth
         size.height = max(size.height, 168)
         let frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         var win = window.frame
@@ -588,11 +613,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     infoColor = .secondaryLabelColor
                 }
             } else {
-                let allowed = !sessionACOnly || onACPower()
-                if allowed, !openAssertion.isHeld {
+                if !openAssertion.isHeld {
                     openAssertion.hold(reason: "잠자기 방지: 뚜껑이 열렸을 때만 켜 두기")
-                } else if !allowed, openAssertion.isHeld {
-                    openAssertion.release()
                 }
             }
         }
@@ -648,9 +670,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func updateButtons() {
         let busy = isStarting || isStopping || updateBusy
-        startBtn?.isEnabled = !isSessionActive && !busy
-        startBtn?.isHidden = isSessionActive
-        stopBtn?.isEnabled = (isSessionActive || leftoverSleepDisabled) && !busy
+        let showStop = isSessionActive || leftoverSleepDisabled
+        sessionBtn?.title = showStop ? "해제" : "시작"
+        // Enter only starts; it never stops a running session.
+        sessionBtn?.keyEquivalent = showStop ? "" : "\r"
+        sessionBtn?.isEnabled = !busy
         closedSeg?.isEnabled = !isSessionActive && !busy
         openSeg?.isEnabled = !isSessionActive && !busy
         acOnlyCheck?.isEnabled = !isSessionActive && !busy
@@ -670,15 +694,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closedSeg?.setLabel(on ? closedUnlimitedLabel : closedLongLabel, forSegment: closedLabels.count)
     }
 
+    @objc private func mirrorPressed() {
+        if !Mirroring.toggle() { NSSound.beep() }
+        updateMirrorButton()
+        // The switch can settle a moment later; read the real state again.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.updateMirrorButton() }
+    }
+
+    @objc private func screensChanged() {
+        updateMirrorButton()
+    }
+
+    private func updateMirrorButton() {
+        let ok = Mirroring.available()
+        let on = ok && Mirroring.isMirroring()
+        // Label follows the real state, even when mirroring is changed outside the app.
+        let title = on ? "미러링 끄기" : "미러링 켜기"
+        if mirrorButton?.title != title { mirrorButton?.title = title }
+        mirrorButton?.isEnabled = ok
+        mirrorButton?.toolTip = ok ? (on ? "외부 모니터 미러링을 끕니다." : "외부 모니터를 미러링합니다.")
+                                   : "모니터가 2대 이상일 때 쓸 수 있습니다."
+    }
+
     @objc private func keepDisplayOnChanged() {
         UserDefaults.standard.set(keepDisplayOnCheck?.state == .on, forKey: keepDisplayOnKey)
+        UserDefaults.standard.set(keepDisplayOnClosedCheck?.state == .on, forKey: keepDisplayOnClosedKey)
         syncDisplayAssertion()
     }
 
     private func syncDisplayAssertion(endingSession: Bool = false) {
-        if !endingSession, !isStopping, keepDisplayOnCheck?.state == .on,
-           closedArmed() || openArmed(), !thermalSerious(),
-           !sessionACOnly || onACPower(), !batteryLow() {
+        // Each mode has its own "화면도 켜 두기". Closed: the Mac sits in a bag with the lid
+        // shut and an agent still drives the screen, usually on battery. Open: only while the lid is open.
+        let closedWants = keepDisplayOnClosedCheck?.state == .on && closedArmed() && !pausedForBattery
+        let openWants = keepDisplayOnCheck?.state == .on && openArmed() && !lidClosed()
+        if !endingSession, !isStopping, closedWants || openWants, !thermalSerious(), !batteryLow() {
             displayAssertion.hold(reason: "잠자기 방지: 화면 꺼짐 방지")
         } else {
             displayAssertion.release()
@@ -696,7 +745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let session = isSessionActive || isStarting || isStopping
         let lidIsClosed = lidClosed()
         let closedPaused = session && closedUnlimited && sessionACOnly && !onACPower()
-        let openPaused = session && sessionACOnly && !onACPower()
+        let openPaused = false  // "전원 연결 시만" no longer applies to the open mode
         let closedLive = session && closedArmed() && !closedPaused
         let openLive = session && !lidIsClosed && openArmed() && !openPaused
         let closedRemainText = closedUnlimited ? "무한" : (closedUntil.map { fmtDuration($0 - nowEpoch()) } ?? "")
@@ -718,7 +767,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             seg?.isHidden = session
             accent?.isHidden = !live
             if hint === closedHint {
-                closedNote?.isHidden = session
                 closedLiveNote?.isHidden = !(session && armed)
             }
             if live {
@@ -792,6 +840,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func sessionPressed() {
+        if isSessionActive || leftoverSleepDisabled { stopPressed() } else { startPressed() }
+    }
+
     @objc func startPressed() {
         guard !isStarting, !isSessionActive, !updateBusy else { return }
         let closedIdx = max(0, closedSeg?.selectedSegment ?? 3)
@@ -853,11 +905,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openUnlimited = false
             return
         }
-        if !sessionACOnly || onACPower() {
-            guard openAssertion.hold(reason: "잠자기 방지: 뚜껑이 열렸을 때만 켜 두기") else {
-                lastError = "잠자기 방지 요청을 만들지 못했습니다"
-                return
-            }
+        guard openAssertion.hold(reason: "잠자기 방지: 뚜껑이 열렸을 때만 켜 두기") else {
+            lastError = "잠자기 방지 요청을 만들지 못했습니다"
+            return
         }
         openRunning = true
         openUnlimited = openSeconds < 0
