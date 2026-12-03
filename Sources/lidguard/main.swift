@@ -140,7 +140,11 @@ final class LinkLabel: NSTextField {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: NSWindow?
+    var window: DropPanel?
+    private var statusItem: NSStatusItem?
+    private var outsideClickMonitor: Any?
+    private var lastIconState: StatusIconState?
+    private var lastOutsideHide: TimeInterval = 0
     var closedCard: NSView?
     var openCard: NSView?
     var closedAccent: NSView?
@@ -205,8 +209,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(.accessory)  // menu bar only, no Dock icon
         buildUI()
+        setUpStatusItem()
         monitor.onChange = { [weak self] in
             guard let self, self.windowVisible else { return }
             self.updateMonitorLine()
@@ -217,6 +222,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         checkForUpdatesIfDue()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
+            self?.updateStatusIcon()
         }
         // Lets macOS coalesce wakeups with other timers.
         timer.tolerance = 0.3
@@ -230,12 +236,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         Mirroring.observeChanges { [weak self] in self?.updateMirrorButton() }
-        window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        // Show the panel once at launch so it is clear where the app went.
+        // Wait a moment: the menu bar icon has no screen position right after it is created.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.showPanel() }
     }
 
+    // Hiding the panel never quits: the app lives in the menu bar.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        false
+    }
+
+    // Opening the app again from Finder or Spotlight shows the panel.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPanel()
+        return false
+    }
+
+    // MARK: Menu bar icon and panel
+
+    private func setUpStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.target = self
+        item.button?.action = #selector(statusItemClicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItem = item
+        updateStatusIcon()
+        // A click anywhere outside the app closes the panel. Mouse-only global monitors
+        // need no Accessibility permission.
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.closePanelOnOutsideClick()
+        }
+    }
+
+    @objc private func statusItemClicked() {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            showStatusMenu()
+            return
+        }
+        // The press on the icon itself reaches the outside-click monitor first and hides the
+        // panel; the release then lands here. Treat that pair as "close", not "close and reopen".
+        if ProcessInfo.processInfo.systemUptime - lastOutsideHide < 0.5 { return }
+        if window?.isVisible == true { hidePanel() } else { showPanel(underIcon: true) }
+    }
+
+    private func showStatusMenu() {
+        guard let button = statusItem?.button else { return }
+        let menu = NSMenu()
+        let open = NSMenuItem(title: "열기", action: #selector(showPanelFromMenu), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        let update = NSMenuItem(title: "업데이트 확인…", action: #selector(checkUpdatesMenu), keyEquivalent: "")
+        update.target = self
+        menu.addItem(update)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: isSessionActive ? "종료 (켜 둔 것도 해제)" : "종료",
+                              action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+    }
+
+    @objc private func showPanelFromMenu() { showPanel() }
+
+    /// underIcon: opened by clicking the menu bar icon, so drop down right under it.
+    /// Otherwise (launch, reopen from Finder/Spotlight, menu) open at the top right of the
+    /// screen with the mouse: the icon may sit on another display or behind the notch.
+    func showPanel(underIcon: Bool = false) {
+        guard let window else { return }
+        sizeWindow(animate: false)
+        if underIcon, let button = statusItem?.button, let barWindow = button.window,
+           let screen = barWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(barWindow.frame) }),
+           barWindow.frame.maxY >= screen.frame.maxY - 40 {  // icon really sits in the menu bar
+            let icon = barWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            let visible = screen.visibleFrame
+            let size = window.frame.size
+            var x = icon.midX - size.width / 2
+            x = min(max(x, visible.minX + 8), visible.maxX - size.width - 8)
+            window.setFrameOrigin(NSPoint(x: x, y: icon.minY - size.height - 4))
+        } else if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            let size = window.frame.size
+            window.setFrameOrigin(NSPoint(x: visible.maxX - size.width - 8, y: visible.maxY - size.height - 4))
+        } else {
+            window.center()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        statusItem?.button?.highlight(true)
+    }
+
+    func hidePanel() {
+        window?.orderOut(nil)
+        statusItem?.button?.highlight(false)
+    }
+
+    /// Outside click closes the panel, except while the administrator password window
+    /// (start/stop) or an update dialog is up: clicking into that dialog must not close it.
+    private func closePanelOnOutsideClick() {
+        guard window?.isVisible == true else { return }
+        if isStarting || isStopping || updateBusy || updatePrompting { return }
+        hidePanel()
+        lastOutsideHide = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func currentIconState() -> StatusIconState {
+        if pausedForBattery { return .waiting }
+        if closedRunning { return .closedLid }
+        if openRunning { return .openOnly }
+        if infoColor == .systemOrange, infoMessage?.isEmpty == false { return .autoStopped }
+        return .idle
+    }
+
+    func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let state = currentIconState()
+        if state == lastIconState { return }
+        lastIconState = state
+        button.image = state.image()
+        button.toolTip = state.tip
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -271,27 +391,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func buildUI() {
-        let window = NSWindow(
+        // Menu bar panel: drops down under the status icon, no title bar, no Dock icon.
+        let window = DropPanel(
             contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: 300),
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
         window.title = "lidguard 잠자기 방지"
-        // Version at the right end of the title bar, lighter than the title.
-        let versionLabel = NSTextField(labelWithString: "v\(currentAppVersion())")
-        versionLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .light)
-        versionLabel.textColor = .secondaryLabelColor
-        versionLabel.sizeToFit()
-        let versionBox = NSView(frame: NSRect(x: 0, y: 0, width: versionLabel.frame.width + 14, height: 28))
-        versionLabel.setFrameOrigin(NSPoint(x: 0, y: (28 - versionLabel.frame.height) / 2))
-        versionBox.addSubview(versionLabel)
-        let versionAccessory = NSTitlebarAccessoryViewController()
-        versionAccessory.view = versionBox
-        versionAccessory.layoutAttribute = .trailing
-        window.addTitlebarAccessoryViewController(versionAccessory)
-        window.isReleasedWhenClosed = true
-        window.center()
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = .statusBar
+        window.hidesOnDeactivate = false
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.onEscape = { [weak self] in self?.hidePanel() }
         self.window = window
 
         func label(_ text: String, size: CGFloat, weight: NSFont.Weight) -> NSTextField {
@@ -500,23 +615,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         errorLabel.isHidden = true
         self.errorLabel = errorLabel
 
+        // Heading (was the title bar): name on the left, version thin at the right end.
+        let titleLabel = label("lidguard 잠자기 방지", size: 13, weight: .semibold)
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let versionLabel = label("v\(currentAppVersion())", size: 12, weight: .light)
+        versionLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .light)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let headFill = NSView()
+        headFill.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let heading = NSStackView(views: [titleLabel, headFill, versionLabel])
+        heading.orientation = .horizontal
+        heading.alignment = .firstBaseline
+
         // Status line sits at the very bottom, under the status message.
-        let root = NSStackView(views: [topBar, closedCard, rule, openCard, errorLabel, status])
+        let root = NSStackView(views: [heading, topBar, closedCard, rule, openCard, errorLabel, status])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 16
+        root.setCustomSpacing(10, after: heading)
         root.setCustomSpacing(6, after: topBar)
         root.setCustomSpacing(20, after: openCard)
         root.setCustomSpacing(8, after: errorLabel)
-        root.edgeInsets = NSEdgeInsets(top: 10, left: 22, bottom: 14, right: 22)
+        root.edgeInsets = NSEdgeInsets(top: 14, left: 22, bottom: 14, right: 22)
         root.translatesAutoresizingMaskIntoConstraints = false
         closedCard.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -44).isActive = true
         openCard.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         rule.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         errorLabel.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         topBar.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
+        heading.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
 
-        let content = NSView()
+        // Rounded, translucent background like a system menu bar panel.
+        let content = NSVisualEffectView()
+        content.material = .popover
+        content.blendingMode = .behindWindow
+        content.state = .active
+        content.wantsLayer = true
+        content.layer?.cornerRadius = 10
+        content.layer?.masksToBounds = true
         content.translatesAutoresizingMaskIntoConstraints = false
         window.contentView = content
         content.addSubview(root)
@@ -1258,7 +1395,7 @@ enum LidguardApp {
         appMenu.addItem(withTitle: "잠자기 방지 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         app.mainMenu = menu
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(.accessory)
         app.run()
     }
 }
