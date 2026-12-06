@@ -51,6 +51,10 @@ esac
 EOF
 cat >"$TMP/curl" <<EOF
 #!/bin/bash
+if [ -e "$TMP/flaky" ]; then
+  n=\$(( \$(cat "$TMP/flaky" 2>/dev/null || echo 0) + 1 )); echo \$n >"$TMP/flaky"
+  [ \$(( n % 2 )) = 1 ] && exit 7
+fi
 if [ "\$(cat "$TMP/http")" = ok ]; then echo '<HTML><HEAD><TITLE>Success</TITLE></HEAD></HTML>'; else exit 7; fi
 EOF
 chmod +x "$TMP/networksetup" "$TMP/curl"
@@ -58,6 +62,7 @@ chmod +x "$TMP/networksetup" "$TMP/curl"
 net() {
   ${NETEXEC:-} env LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
   LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" LIDGUARD_FAKE_INSTANT_FILE="$TMP/instant" \
+  LIDGUARD_FAKE_CLAMSHELL="${LIDGUARD_FAKE_CLAMSHELL:-No}" LIDGUARD_FAKE_IDLE_SECONDS="${IDLE:-9999}" \
   LIDGUARD_NET_FLAP_LIMIT="${FLAP:-5}" LIDGUARD_NET_FLAP_WINDOW=60 LIDGUARD_NET_FLAP_FREEZE=60 \
   LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
   LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
@@ -70,7 +75,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -165,16 +170,17 @@ wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not return to the hotspo
 no_unsaved
 stop_keeper
 
-# 9) manual hotspot is held (pin) even though Office ranks higher; auto releases it
+# 9) a held manual pick keeps a fair-signal higher network (-74) away, but a strong
+#    steady one (-60) wins over the hold
 reset
 net rank set Office "$HOTSPOT" >/dev/null
-air "$HOTSPOT" -50 Office -60; on Office
+air "$HOTSPOT" -50 Office -74; on Office; net learn Office >/dev/null
 net hotspot | grep -q '^connected .*network=hotspot'
 net status | grep -q "pin=$HOTSPOT"
 keeper; sleep 3
-[ "$(last_join)" = "$HOTSPOT" ] || fail "keeper undid a manual hotspot switch"
-net auto | grep -q '^already'
-wait_for '[ "$(last_join)" = Office ]' || fail "auto did not release the pin"
+[ "$(last_join)" = "$HOTSPOT" ] || fail "left the hotspot for a fair-signal Office"
+air "$HOTSPOT" -50 Office -60
+wait_for '[ "$(last_join)" = Office ]' || fail "strong Office did not win over the hold"
 stop_keeper
 
 # 10) manual wifi: best ranked non-hotspot on the air; unsaved names refused
@@ -247,15 +253,17 @@ reset
 air "dsms 5g" -50; on "dsms 5g"; printf '%s\n' "$HOTSPOT" >"$TMP/instant"
 net hotspot | grep -q '^connected .*network=hotspot'
 
-# 19) a switch made outside (Wi-Fi menu) is held: no move back to a higher rank
+# 19) the user picks a network by hand (lid open, input just now): held, and an
+#     unsteady connection on it is not taken away
 reset
-net rank set Office "$HOTSPOT" >/dev/null
-air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
-keeper; sleep 2
-on "$HOTSPOT"                      # the user picks the hotspot by hand
-wait_for 'grep -qs "outside switch to $HOTSPOT: holding it" "$TMP/net.log"' || fail "outside switch not held"
-n=$(joins); sleep 4
-[ "$(joins)" = "$n" ] || fail "moved away from a hand-picked network"
+net rank set "dsms 5g" "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 "dsms 5g" -74; on "dsms 5g"; net learn "dsms 5g" >/dev/null; on "$HOTSPOT"
+IDLE=5 keeper; sleep 2
+on "dsms 5g"; touch "$TMP/flaky"   # hand-picked, internet drops now and then
+wait_for 'grep -qs "user switch to dsms 5g (lid open, input 5s ago): holding it" "$TMP/net.log"' || fail "user switch not held"
+wait_for '[ "$(grep -c "unstable: probe failed" "$TMP/net.log")" -ge 2 ]' || fail "drops not noticed"
+sleep 2
+[ "$(joins)" = 0 ] || fail "took away a hand-picked network"
 stop_keeper
 
 # 20) flapping: too many network changes freeze ranking moves
@@ -286,6 +294,39 @@ wait_for 'grep -qs "auto-join online after power on" "$TMP/net.log"' || fail "no
 grep -q "user-activity pulse" "$TMP/net.log"
 grep -q "offline attempt=1 lid=closed scan=0 hotspot=no" "$TMP/net.log"
 grep -q "wifi off/on reason=offline attempt=2" "$TMP/net.log"
+stop_keeper
+
+# 23) macOS moves on its own (lid closed, nobody at the Mac): not held, and
+#     ranking brings it back to the higher network once it is steady
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+LIDGUARD_FAKE_CLAMSHELL=Yes keeper; sleep 2
+on "$HOTSPOT"                      # macOS auto-join
+wait_for 'grep -qs "macOS switched to $HOTSPOT (lid closed, input 9999s ago): not held" "$TMP/net.log"' || fail "macOS switch misread"
+net status | grep -vq "pin=" || fail "macOS switch was pinned"
+wait_for '[ "$(last_join)" = Office ]' || fail "did not move back to Office"
+stop_keeper
+
+# 24) lid open but nobody touched the Mac: also macOS, not held
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+IDLE=600 keeper; sleep 2
+on "$HOTSPOT"
+wait_for 'grep -qs "macOS switched to $HOTSPOT (lid open, input 600s ago): not held" "$TMP/net.log"' || fail "idle switch held"
+stop_keeper
+
+# 25) macOS moves to a weak church Wi-Fi whose internet keeps dropping: back to the hotspot
+reset
+net rank set "dsms 5g" "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 "dsms 5g" -80; on "dsms 5g"; net learn "dsms 5g" >/dev/null; on "$HOTSPOT"
+keeper; sleep 3
+[ "$(joins)" = 0 ] || fail "moved to a weak higher-ranked Wi-Fi"
+on "dsms 5g"; touch "$TMP/flaky"   # macOS auto-join, nobody at the Mac
+wait_for 'grep -qs "macOS switched to dsms 5g" "$TMP/net.log"' || fail "macOS switch not seen"
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "not rescued to the hotspot"
+grep -q "unstable on dsms 5g (2 drops in 300s): trying \[$HOTSPOT\]" "$TMP/net.log"
 stop_keeper
 
 echo "net tests passed"

@@ -513,6 +513,30 @@ enum NetGuard {
     /// lid made the hotspot appear at once. While recovering, declare local
     /// user activity (as a key press would) so Wi-Fi and Continuity behave as
     /// if someone were at the Mac. Released right after the attempt.
+    /// When this process last declared user activity (it resets the idle clock).
+    static var lastPulse: Date?
+
+    /// Seconds since the last real keyboard or mouse input (IOHIDSystem).
+    static func userIdleSeconds() -> Double {
+        if let v = env["LIDGUARD_FAKE_IDLE_SECONDS"], let d = Double(v) { return d }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard service != 0 else { return .infinity }
+        defer { IOObjectRelease(service) }
+        guard let v = IORegistryEntryCreateCFProperty(service, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue() as? NSNumber else { return .infinity }
+        return v.doubleValue / 1_000_000_000
+    }
+
+    /// A network change we did not make counts as the user's own pick only
+    /// when someone is at the Mac: lid open and real input in the last
+    /// 2 minutes (not our own activity pulse). Anything else is macOS
+    /// auto-join, which is not held.
+    static func looksLikeUserPick() -> Bool {
+        guard readLidState() == .open else { return false }
+        if let p = lastPulse, Date().timeIntervalSince(p) < 180 { return false }
+        return userIdleSeconds() < 120
+    }
+
     final class ActivityPulse {
         private var id: IOPMAssertionID = 0
         func begin() {
@@ -524,6 +548,7 @@ enum NetGuard {
             let r = IOPMAssertionDeclareUserActivity("lidguard: 네트워크 복구" as CFString,
                                                      kIOPMUserActiveLocal, &newID)
             if r == kIOReturnSuccess { id = newID }
+            NetGuard.lastPulse = Date()
             NetGuard.log("user-activity pulse rc=\(r)")
         }
         func end() {
@@ -748,13 +773,13 @@ final class NetKeeper {
         let recheck = g.intEnv("LIDGUARD_NET_RECHECK", 3)
         let backoff = g.listEnv("LIDGUARD_NET_BACKOFF", [5, 10, 20, 40])
         let cooldown = g.intEnv("LIDGUARD_NET_COOLDOWN", 60)
-        let scanEvery = max(1, g.intEnv("LIDGUARD_NET_SCAN_EVERY", 60))
-        let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 300)
-        let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [600, 1200, 2400, 3600])
+        let scanEvery = max(1, g.intEnv("LIDGUARD_NET_SCAN_EVERY", 30))
+        let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 90)
+        let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [120, 240, 360])
         let upgradeHits = max(1, g.intEnv("LIDGUARD_NET_UPGRADE_HITS", 3))
-        let flapLimit = max(1, g.intEnv("LIDGUARD_NET_FLAP_LIMIT", 3))
-        let flapWindow = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_WINDOW", 1200))
-        let flapFreeze = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_FREEZE", 1800))
+        let flapLimit = max(1, g.intEnv("LIDGUARD_NET_FLAP_LIMIT", 4))
+        let flapWindow = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_WINDOW", 600))
+        let flapFreeze = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_FREEZE", 180))
         g.log("keeper start pid=\(getpid()) ranking=\(g.ranking().joined(separator: " > ")) scan=\(scanEvery)s dwell=\(minDwell)s upgrade>=\(g.upgradeMinRSSI)dBm x\(upgradeHits)")
 
         var attempts = 0
@@ -774,8 +799,14 @@ final class NetKeeper {
         let cycleEvery = g.intEnv("LIDGUARD_NET_CYCLE_EVERY", 300)
         var lastLid = readLidState()
 
+        var flaky: [Date] = []          // probe failures that recovered on recheck
+        var flakySSID: String?
+        let flakyLimit = max(1, g.intEnv("LIDGUARD_NET_FLAKY_LIMIT", 2))
+        let flakyWindow = TimeInterval(g.intEnv("LIDGUARD_NET_FLAKY_WINDOW", 300))
+
         while !stopFlag {
             var s = g.snapshot()
+            let firstFailed = !s.online
             if !s.online && recheck > 0 && !stopFlag {
                 // One quick recheck so a single dropped probe does not switch.
                 sleepInterruptible(recheck)
@@ -787,17 +818,25 @@ final class NetKeeper {
             publish(s, busy: false)
             if stopFlag { break }
 
-            // A change of network we did not make (the user's Wi-Fi menu, or
-            // macOS auto-join) that has internet is respected for a while.
+            // A change of network we did not make: the user's own pick from
+            // the Wi-Fi menu is held for a while; macOS auto-join is not, so
+            // ranking can move back as soon as a better network is steady.
             if let cur = s.ssid, cur != lastSSID {
                 if lastSSID != nil {
                     switches.append(Date())
                     let ours = g.lastKeeperJoin.map { $0.ssid == cur && Date().timeIntervalSince($0.at) < 90 } ?? false
-                    if !ours && s.online && g.activePin() != cur {
-                        g.setPin(cur)
-                        g.log("outside switch to \(cur): holding it (no ranking moves for \(g.intEnv("LIDGUARD_NET_PIN", 1800))s)")
+                    if ours {
+                        lastSwitch = Date()
+                    } else if g.looksLikeUserPick() {
+                        if s.online && g.activePin() != cur {
+                            g.setPin(cur)
+                            g.log("user switch to \(cur) (lid open, input \(Int(g.userIdleSeconds()))s ago): holding it for \(g.intEnv("LIDGUARD_NET_PIN", 1800))s")
+                        }
+                        lastSwitch = Date()
+                    } else {
+                        let idle = g.userIdleSeconds()
+                        g.log("macOS switched to \(cur) (lid \(readLidState().rawValue), input \(idle.isFinite ? "\(Int(idle))s" : "?") ago): not held")
                     }
-                    lastSwitch = Date()
                 }
                 lastSSID = cur
             }
@@ -849,11 +888,45 @@ final class NetKeeper {
             } else {
                 if attempts > 0 { g.log("recovered after \(attempts) attempt(s)") }
                 attempts = 0; nextAttempt = .distantPast
-                let pinned = g.activePin().map { $0 == s.ssid } ?? false
-                if s.onWifi && s.rank != 0 && !pinned && Date() >= frozenUntil {
-                    // Not on the top-ranked network: look for a better one.
-                    wait = min(poll, scanEvery)
-                    if Date().timeIntervalSince(lastScan) >= Double(scanEvery) - 0.5 {
+                // Unstable connection: the internet keeps dropping for a moment.
+                if s.ssid != flakySSID { flaky = []; flakySSID = s.ssid }
+                if firstFailed {
+                    flaky.append(Date())
+                    g.log("unstable: probe failed then recovered on \(s.ssid ?? "?")")
+                }
+                flaky = flaky.filter { Date().timeIntervalSince($0) < flakyWindow }
+                let userHeld = s.ssid != nil && g.activePin() == s.ssid
+                let dwellNow = Date().timeIntervalSince(lastSwitch) >= Double(minDwell)
+                if !flaky.isEmpty { wait = min(wait, 20) }  // watch an unstable network closely
+                if s.onWifi, let cur = s.ssid, flaky.count >= flakyLimit, !userHeld, dwellNow,
+                   Date() >= frozenUntil {
+                    // macOS (or ranking) put us on a network whose internet is not
+                    // steady, e.g. a weak church Wi-Fi: go to one with a usable
+                    // signal, the hotspot included even if only found by name.
+                    publish(s, busy: true)
+                    var moved: String?
+                    let ran = withOpLock {
+                        guard let dev = g.wifiDevice() else { return }
+                        let air = g.visibleNetworks()
+                        let targets = g.candidates(.auto, ssid: nil, dev: dev).filter {
+                            $0 != cur && (air?[$0] ?? 0) >= g.usableRSSI
+                        }
+                        g.log("unstable on \(cur) (\(flaky.count) drops in \(Int(flakyWindow))s): trying [\(targets.joined(separator: ", "))]")
+                        for t in targets where g.join(t, dev: dev, reason: "unstable") { moved = t; break }
+                        if moved == nil && !g.join(cur, dev: dev, reason: "unstable-back") {
+                            _ = g.switchTo(.auto, ssid: nil, reason: "unstable-back")
+                        }
+                    }
+                    if ran {
+                        flaky = []; lastSwitch = Date(); lastLine = ""; wait = 1
+                        if moved == nil { g.log("no steadier network found; staying on \(cur)") }
+                    }
+                } else if s.onWifi && s.rank != 0 && Date() >= frozenUntil {
+                    // Not on the top-ranked network: look for a better one. A strong,
+                    // steady higher-ranked network wins even over a held pick.
+                    let every = candidate != nil ? max(1, scanEvery / 2) : scanEvery
+                    wait = min(wait, poll, every)
+                    if Date().timeIntervalSince(lastScan) >= Double(every) - 0.5 {
                         lastScan = Date()
                         // Lid closed: scans see little unless someone seems to be at the Mac.
                         let pulse = NetGuard.ActivityPulse()
