@@ -1,6 +1,8 @@
 #!/bin/bash
-# Exercises `lidguard --net` with a fake networksetup, curl and router state.
-# Nothing here touches the real Wi-Fi.
+# Exercises `lidguard --net` with a fake networksetup, curl, scan and router
+# state. Nothing here touches the real Wi-Fi.
+# Rule: online first. A working connection is left alone; when it drops, the
+# keeper joins a visible saved network that works, hotspot first.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,23 +15,27 @@ if [ -z "${LIDGUARD_BIN:-}" ]; then
   LIDGUARD_BIN="$ROOT/dist/잠자기방지.app/Contents/MacOS/lidguard"
 fi
 BIN="$LIDGUARD_BIN"
-SSID="kwang’s18"
+HOTSPOT="kwang’s18"
 HOT="76:d5:e8:21:d9:64"
-OTHER="aa:bb:cc:dd:ee:ff"
+WIFI_R="b0:38:6c:48:33:43"
 
-# Fake networksetup: joining $SSID puts us on the hotspot router and online,
-# unless $TMP/join_fails exists. Every call is logged one per line.
+# Fake networksetup.
+#   $TMP/scan   SSIDs on the air (one per line)
+#   $TMP/dead   SSIDs that associate but have no internet
+# Joining a visible SSID moves the route to it; hotspot -> $HOT, else $WIFI_R.
 cat >"$TMP/networksetup" <<EOF
 #!/bin/bash
 printf '%s\n' "\$*" >>"$TMP/ns.log"
 case "\$1" in
   -listallhardwareports) printf 'Hardware Port: Wi-Fi\nDevice: en0\n' ;;
+  -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tLeeHome\n\tKTX-WiFi-Free\n' ;;
   -getairportpower) cat "$TMP/power" ;;
   -setairportpower) echo "Wi-Fi Power (en0): On" >"$TMP/power"
-    if [ -e "$TMP/autojoin" ]; then echo "en0 $HOT" >"$TMP/sig"; echo 200 >"$TMP/http"; fi ;;
+    if [ -e "$TMP/autojoin" ]; then echo "en0 $WIFI_R" >"$TMP/sig"; echo 200 >"$TMP/http"; fi ;;
   -setairportnetwork)
-    if [ -e "$TMP/join_fails" ]; then echo "Could not find network \$3."; exit 0; fi
-    echo "en0 $HOT" >"$TMP/sig"; echo 200 >"$TMP/http" ;;
+    if ! grep -qxF -- "\$3" "$TMP/scan"; then echo "Could not find network \$3."; exit 0; fi
+    if [ "\$3" = "$HOTSPOT" ]; then echo "en0 $HOT" >"$TMP/sig"; else echo "en0 $WIFI_R" >"$TMP/sig"; fi
+    if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo 000 >"$TMP/http"; else echo 200 >"$TMP/http"; fi ;;
 esac
 EOF
 cat >"$TMP/curl" <<EOF
@@ -42,88 +48,98 @@ chmod +x "$TMP/networksetup" "$TMP/curl"
 
 net() {
   LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
-  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_NET_POLL=1 LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 \
+  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" \
+  LIDGUARD_NET_POLL=1 LIDGUARD_NET_RECHECK=1 LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
 }
 reset() {
-  rm -f "$TMP"/net.* "$TMP/net_known_routers" "$TMP/net_stop" "$TMP/join_fails" "$TMP/autojoin"
+  rm -f "$TMP"/net.* "$TMP/net_known_routers" "$TMP/net_stop" "$TMP/autojoin" "$TMP/dead"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
+  printf '%s\n' "$HOTSPOT" "dsms 5g" "SomeoneElse" >"$TMP/scan"
+  echo "$HOT" >"$TMP/net_known_routers"
   echo "en0 $HOT" >"$TMP/sig"
   echo 200 >"$TMP/http"
 }
 joins() { grep -c -- '-setairportnetwork' "$TMP/ns.log" || true; }
-only_hotspot_joined() {
-  if grep -- '-setairportnetwork' "$TMP/ns.log" | grep -v -- "-setairportnetwork en0 $SSID\$"; then
-    echo "fail: joined something other than $SSID" >&2; exit 1
-  fi
+joined() { grep -- '-setairportnetwork' "$TMP/ns.log" | sed 's/^-setairportnetwork en0 //' || true; }
+not_unsaved() {
+  if joined | grep -qx "SomeoneElse"; then echo "fail: joined an unsaved network" >&2; exit 1; fi
 }
+offline() { echo 000 >"$TMP/http"; echo "" >"$TMP/sig"; }
 fail() { echo "fail: $*" >&2; exit 1; }
+wait_log() { for _ in $(seq 1 30); do grep -qs "$1" "$TMP/net.log" && return 0; sleep 0.5; done; return 1; }
 
-# 1) healthy + unverified: status ok, connect does not rejoin
+# 1) online on the hotspot: status hotspot, auto changes nothing
 reset
-net status | grep -q "online=yes network=unverified"
-net connect | grep -q '^already'
-[ "$(joins)" = 0 ] || fail "connect rejoined a healthy network"
+net status | grep -q "online=yes network=hotspot"
+net auto | grep -q '^already'
+[ "$(joins)" = 0 ] || fail "auto rejoined a working hotspot"
 
-# 2) learn, then healthy hotspot: connect still does nothing
-net learn | grep -q "learned router=$HOT"
-net status | grep -q "network=hotspot"
-net connect | grep -q '^already'
-[ "$(joins)" = 0 ] || fail "connect rejoined the hotspot"
+# 2) online on saved Wi-Fi with the hotspot visible: auto keeps the Wi-Fi
+echo "en0 $WIFI_R" >"$TMP/sig"
+net status | grep -q "online=yes network=wifi"
+net auto | grep -q '^already .*network=wifi'
+[ "$(joins)" = 0 ] || fail "forced a working Wi-Fi over to the hotspot"
 
-# 3) other network (online): status non-zero, connect joins only the hotspot
-echo "en0 $OTHER" >"$TMP/sig"
-if net status >/dev/null; then fail "other network reported healthy"; fi
-{ net status || true; } | grep -q "network=other-network"
-net connect | grep -q '^connected .*network=hotspot'
-[ "$(joins)" = 1 ]; only_hotspot_joined
+# 3) manual hotspot / wifi switches
+net hotspot | grep -q '^connected .*network=hotspot'
+[ "$(joined | tail -1)" = "$HOTSPOT" ]
+net hotspot | grep -q '^already'
+net wifi | grep -q '^connected .*network=wifi'
+[ "$(joined | tail -1)" = "dsms 5g" ]
+net wifi | grep -q '^already'
+{ net wifi "LeeHome" || true; } | grep -q '^failed'       # saved but not on the air
+{ net wifi "SomeoneElse" || true; } | grep -q '^failed'   # not saved: never joined
+not_unsaved
 
-# 4) offline: connect joins and records the router it lands on
+# 4) offline, hotspot gone: auto falls to the visible saved Wi-Fi
 reset
-echo 000 >"$TMP/http"; echo "" >"$TMP/sig"
-net connect | grep -q '^connected'
-grep -qx "$HOT" "$TMP/net_known_routers"
-only_hotspot_joined
+offline; printf '%s\n' "dsms 5g" "SomeoneElse" >"$TMP/scan"
+net auto | grep -q '^connected .*network=wifi'
+[ "$(joined)" = "dsms 5g" ]
 
-# 5) Wi-Fi power off: connect turns it on and joins the hotspot
+# 5) offline, both visible: hotspot first
 reset
-echo "Wi-Fi Power (en0): Off" >"$TMP/power"; echo 000 >"$TMP/http"
-net connect | grep -q '^connected'
-grep -q -- '-setairportpower en0 on' "$TMP/ns.log"
-only_hotspot_joined
+offline
+net auto | grep -q '^connected .*network=hotspot'
+[ "$(joined)" = "$HOTSPOT" ]
 
-# 5b) Wi-Fi power off, macOS auto-joins the hotspot on power on: no extra join
+# 6) offline, hotspot visible but dead: tries it, then the Wi-Fi
 reset
-net learn >/dev/null
-echo "Wi-Fi Power (en0): Off" >"$TMP/power"; echo 000 >"$TMP/http"; echo "" >"$TMP/sig"; touch "$TMP/autojoin"
-net connect | grep -q '^connected .*network=hotspot'
-[ "$(joins)" = 0 ] || fail "joined while macOS auto-join already recovered"
+offline; echo "$HOTSPOT" >"$TMP/dead"
+net auto | grep -q '^connected .*network=wifi'
+[ "$(joined | tr '\n' '|')" = "$HOTSPOT|dsms 5g|" ]
+
+# 7) Wi-Fi power off, macOS auto-joins something that works: accepted as is
+reset
+echo "Wi-Fi Power (en0): Off" >"$TMP/power"; offline; touch "$TMP/autojoin"
+net auto | grep -q '^connected .*network=wifi'
+[ "$(joins)" = 0 ] || fail "joined although auto-join already got online"
 grep -q "auto-join online after power on" "$TMP/net.log"
 
-# 6) watch: a healthy network is never joined
+# 8) watch: working Wi-Fi with the hotspot visible is never switched
 reset
-net learn >/dev/null
+echo "en0 $WIFI_R" >"$TMP/sig"
 net watch & W=$!
 sleep 3
-[ "$(joins)" = 0 ] || fail "watch joined while healthy"
-# 7) ...then an outage: two failed checks, then one join, then recovered
-echo 000 >"$TMP/http"; echo "" >"$TMP/sig"
-for _ in $(seq 1 20); do grep -qs "recovered\|joined online" "$TMP/net.log" && break; sleep 0.5; done
-grep -q "join ssid=$SSID reason=offline attempt=1" "$TMP/net.log"
-grep -q "joined online" "$TMP/net.log"
-# 8) ...then a switch to another network while online: rejoin the hotspot
-echo "en0 $OTHER" >"$TMP/sig"
-for _ in $(seq 1 20); do grep -qs "reason=other-network" "$TMP/net.log" && break; sleep 0.5; done
-grep -q "reason=other-network attempt=1" "$TMP/net.log"
-only_hotspot_joined
-# status sees the running watcher; stop ends it
+[ "$(joins)" = 0 ] || fail "watch switched a working Wi-Fi"
+# ...outage with the hotspot visible: hotspot first
+offline
+wait_log "joined $HOTSPOT online"
+# ...hotspot drops off the air and goes offline: falls to dsms 5g
+printf '%s\n' "dsms 5g" >"$TMP/scan"; offline
+wait_log "joined dsms 5g online"
+# ...hotspot comes back while Wi-Fi works: stays on Wi-Fi
+printf '%s\n' "$HOTSPOT" "dsms 5g" >"$TMP/scan"
+n=$(joins); sleep 3
+[ "$(joins)" = "$n" ] || fail "watch moved a working Wi-Fi to the hotspot"
 net status | grep -q "watcher=running"
 net stop | grep -q '^stopped'
 wait "$W"
 grep -q "watch stop" "$TMP/net.log"
-net status | grep -q "watcher=stopped" || true
+not_unsaved
 
 # 9) a second watcher refuses to run alongside the first
 reset
@@ -132,23 +148,23 @@ sleep 1
 net watch | grep -q already-running
 net stop >/dev/null; wait "$W"
 
-# 10) join keeps failing: backoff, then cool down after the last try
+# 10) nothing works: backoff, then cool down
 reset
-touch "$TMP/join_fails"; echo 000 >"$TMP/http"; echo "" >"$TMP/sig"
+offline; : >"$TMP/scan"
 BACKOFF=1,1,1 COOLDOWN=60 net watch & W=$!
-for _ in $(seq 1 30); do grep -qs "giving up" "$TMP/net.log" && break; sleep 0.5; done
+wait_log "giving up"
+grep -q "no visible saved network" "$TMP/net.log"
 grep -q "retry in 1s" "$TMP/net.log"
 grep -q "giving up for 60s after 3 attempts" "$TMP/net.log"
-n=$(joins); sleep 3
-[ "$(joins)" = "$n" ] || fail "joined during cooldown"
-only_hotspot_joined
+sleep 3
+[ "$(grep -c 'no visible saved network' "$TMP/net.log")" = 3 ] || fail "tried during cooldown"
 net stop >/dev/null; wait "$W"
 
 # 11) another working route (not Wi-Fi) is left alone
 reset
 echo "en5 11:22:33:44:55:66" >"$TMP/sig"
 { net learn || true; } | grep -q learn-failed || fail "learned a non-Wi-Fi route"
-net connect | grep -q '^already .*network=not-on-wifi'
+net auto | grep -q '^already .*network=not-on-wifi'
 [ "$(joins)" = 0 ]
 
 echo "net tests passed"
