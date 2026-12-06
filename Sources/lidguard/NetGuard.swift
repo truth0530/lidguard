@@ -621,7 +621,13 @@ enum NetGuard {
         // networksetup can exit 0 on failure; its message is the real result.
         let failed = rc != 0 || out.range(of: #"(?i)could not|failed|error|not find"#, options: .regularExpression) != nil
         log("join ssid=\(ssid) reason=\(reason) rc=\(rc)\(out.isEmpty ? "" : " out=\(out)")")
-        if failed && !associateByName(ssid) { recentFailures[ssid] = Date(); return false }
+        if failed {
+            // The command can report an error (-3900 when macOS auto-join runs at
+            // the same time) while the Mac does end up on `ssid`. Look before
+            // trying again: a second attempt would drop a good connection.
+            if settledOn(ssid, since: start) { return true }
+            if snapshot().ssid == ssid || !associateByName(ssid) { recentFailures[ssid] = Date(); return false }
+        }
         lastKeeperJoin = (ssid, Date())
         let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
         var waited = 0
@@ -641,6 +647,24 @@ enum NetGuard {
         return false
     }
 
+    /// After a join command reported an error: wait a little and check whether
+    /// the Mac is on `ssid` with internet anyway.
+    static func settledOn(_ ssid: String, since start: Date) -> Bool {
+        let wait = intEnv("LIDGUARD_NET_SETTLE_WAIT", 15)
+        var waited = 0
+        while true {
+            let s = snapshot()
+            if s.online && s.ssid == ssid {
+                lastKeeperJoin = (ssid, Date())
+                recentFailures[ssid] = nil
+                log(String(format: "join of %@ reported an error but the Mac is on it with internet (%.1fs): ok", ssid, Date().timeIntervalSince(start)))
+                return true
+            }
+            if waited >= wait { return false }
+            sleep(2); waited += 2
+        }
+    }
+
     /// Try candidates in order until one is online.
     static func switchTo(_ mode: Mode, ssid: String?, reason: String) -> Bool {
         guard let dev = wifiDevice() else { log("switch skipped: no Wi-Fi device"); return false }
@@ -649,6 +673,13 @@ enum NetGuard {
         if list.isEmpty { log("switch \(mode.rawValue) reason=\(reason): no visible saved network"); return false }
         for name in list {
             if join(name, dev: dev, reason: reason) { return true }
+            // Whatever the command said, if the Mac is online now, stop here:
+            // the next join would only cut a working connection.
+            let now = snapshot()
+            if now.online {
+                log("online on \(now.ssid ?? "?") after trying \(name): stopping")
+                return true
+            }
         }
         return false
     }
@@ -912,8 +943,12 @@ final class NetKeeper {
                             $0 != cur && (air?[$0] ?? 0) >= g.usableRSSI
                         }
                         g.log("unstable on \(cur) (\(flaky.count) drops in \(Int(flakyWindow))s): trying [\(targets.joined(separator: ", "))]")
-                        for t in targets where g.join(t, dev: dev, reason: "unstable") { moved = t; break }
-                        if moved == nil && !g.join(cur, dev: dev, reason: "unstable-back") {
+                        for t in targets {
+                            if g.join(t, dev: dev, reason: "unstable") { moved = t; break }
+                            let now = g.snapshot()
+                            if now.online && now.ssid != cur { moved = now.ssid ?? t; break }
+                        }
+                        if moved == nil && !g.snapshot().online && !g.join(cur, dev: dev, reason: "unstable-back") {
                             _ = g.switchTo(.auto, ssid: nil, reason: "unstable-back")
                         }
                     }
@@ -971,7 +1006,14 @@ final class NetKeeper {
                                 guard let dev = g.wifiDevice() else { return }
                                 g.log("upgrade \(from ?? "?")(rank \(s.rank.map { "\($0 + 1)" } ?? "-")) -> \(target)(rank \((ranking.firstIndex(of: target) ?? 0) + 1))")
                                 moved = g.join(target, dev: dev, reason: "upgrade")
-                                if !moved {
+                                let now = g.snapshot()
+                                if !moved && now.online && now.ssid == target {
+                                    moved = true
+                                } else if !moved && now.online {
+                                    // Online somewhere (macOS chose): keep it; ranking
+                                    // moves on from there, without cutting it now.
+                                    g.log("upgrade to \(target) not confirmed, but online on \(now.ssid ?? "?"): no rollback")
+                                } else if !moved {
                                     // The target has no internet: go straight back.
                                     let back = from.map { g.join($0, dev: dev, reason: "upgrade-rollback") } ?? false
                                     if !back { _ = g.switchTo(.auto, ssid: nil, reason: "upgrade-rollback") }

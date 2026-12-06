@@ -46,7 +46,9 @@ case "\$1" in
   -setairportnetwork)
     if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3" && ! grep -qxF -- "\$3" "$TMP/instant" 2>/dev/null; then echo "Could not find network \$3."; exit 0; fi
     echo "en0 \$(router_of "\$3")" >"$TMP/sig"
-    if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo down >"$TMP/http"; else echo ok >"$TMP/http"; fi ;;
+    if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo down >"$TMP/http"; else echo ok >"$TMP/http"; fi
+    # lands on the network but still reports an error (macOS auto-join racing)
+    if grep -qxF -- "\$3" "$TMP/lies" 2>/dev/null; then echo "Failed to join network \$3."; echo "Error: -3900  The operation couldn’t be completed. tmpErr"; fi ;;
 esac
 EOF
 cat >"$TMP/curl" <<EOF
@@ -65,7 +67,7 @@ net() {
   LIDGUARD_FAKE_CLAMSHELL="${LIDGUARD_FAKE_CLAMSHELL:-No}" LIDGUARD_FAKE_IDLE_SECONDS="${IDLE:-9999}" \
   LIDGUARD_NET_FLAP_LIMIT="${FLAP:-5}" LIDGUARD_NET_FLAP_WINDOW=60 LIDGUARD_NET_FLAP_FREEZE=60 \
   LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
-  LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
+  LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_SETTLE_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
   LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
@@ -75,7 +77,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky" "$TMP/lies"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -327,6 +329,32 @@ on "dsms 5g"; touch "$TMP/flaky"   # macOS auto-join, nobody at the Mac
 wait_for 'grep -qs "macOS switched to dsms 5g" "$TMP/net.log"' || fail "macOS switch not seen"
 wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "not rescued to the hotspot"
 grep -q "unstable on dsms 5g (2 drops in 300s): trying \[$HOTSPOT\]" "$TMP/net.log"
+stop_keeper
+
+# 26) the upgrade join reports -3900 but lands on the higher network with internet:
+#     success, no rollback, no second join that would cut it
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -45; on Office; net learn Office >/dev/null; on "$HOTSPOT"
+echo Office >"$TMP/lies"
+keeper
+wait_for 'grep -qs "join of Office reported an error but the Mac is on it with internet" "$TMP/net.log"' || fail "error join not accepted"
+sleep 3
+[ "$(joins)" = 1 ] || fail "joined again after a join that landed: $(joined | tr '\n' ,)"
+grep -q "upgrade-rollback" "$TMP/net.log" && fail "rolled back from a working network"
+net status | grep -q "ssid=Office" || fail "not on Office"
+stop_keeper
+
+# 27) offline recovery: the first candidate reports an error but the Mac is online
+#     on it: no further candidates are tried
+reset
+net rank set "dsms 5g" "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 "dsms 5g" -50; on "dsms 5g"; net learn "dsms 5g" >/dev/null
+echo "dsms 5g" >"$TMP/lies"; offline
+keeper
+wait_for 'grep -qs "join of dsms 5g reported an error but the Mac is on it" "$TMP/net.log"' || fail "offline error join not accepted"
+sleep 3
+[ "$(joins)" = 1 ] || fail "kept joining after landing: $(joined | tr '\n' ,)"
 stop_keeper
 
 echo "net tests passed"
