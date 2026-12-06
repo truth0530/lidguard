@@ -40,7 +40,8 @@ case "\$1" in
   -listallhardwareports) printf 'Hardware Port: Wi-Fi\nDevice: en0\n' ;;
   -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tHome\n\tOffice\n\tKTX-WiFi-Free\n' ;;
   -getairportpower) cat "$TMP/power" ;;
-  -setairportpower) echo "Wi-Fi Power (en0): On" >"$TMP/power"
+  -setairportpower) if [ "\$3" = off ]; then echo "Wi-Fi Power (en0): Off" >"$TMP/power"; echo "" >"$TMP/sig"; echo down >"$TMP/http"; exit 0; fi
+    echo "Wi-Fi Power (en0): On" >"$TMP/power"
     if [ -e "$TMP/autojoin" ]; then echo "en0 \$(router_of 'dsms 5g')" >"$TMP/sig"; echo ok >"$TMP/http"; fi ;;
   -setairportnetwork)
     if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3" && ! grep -qxF -- "\$3" "$TMP/instant" 2>/dev/null; then echo "Could not find network \$3."; exit 0; fi
@@ -190,9 +191,11 @@ grep -q "auto-join online after power on" "$TMP/net.log"
 reset
 offline; : >"$TMP/scan"
 BACKOFF=1,1,1 COOLDOWN=60 keeper
-wait_for 'grep -qs "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log"' || fail "no cooldown"
-sleep 2
-[ "$(grep -c 'no visible saved network' "$TMP/net.log")" = 3 ] || fail "tried during cooldown"
+for _ in $(seq 1 60); do grep -qs "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log" && break; sleep 0.5; done
+grep -q "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log" || fail "no cooldown"
+grep -q "wifi off/on reason=offline attempt=2" "$TMP/net.log" || fail "no Wi-Fi restart"
+n=$(grep -c 'no visible saved network' "$TMP/net.log"); sleep 2
+[ "$(grep -c 'no visible saved network' "$TMP/net.log")" = "$n" ] || fail "tried during cooldown"
 stop_keeper
 
 # 13) one keeper per Mac
@@ -265,6 +268,17 @@ keeper; sleep 2
 echo down >"$TMP/http"             # Office stays associated but the internet is gone
 wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not leave the dead network"
 [ "$(joined | head -1)" = "$HOTSPOT" ] || fail "retried the dead network first"
+stop_keeper
+
+# 22) lid closed, nothing found: user-activity pulse, then a Wi-Fi restart
+#     (macOS auto-joins the hotspot right after power on)
+reset
+offline; : >"$TMP/scan"; touch "$TMP/autojoin"
+LIDGUARD_FAKE_CLAMSHELL=Yes BACKOFF=1,1,1,1 keeper
+wait_for 'grep -qs "auto-join online after power on" "$TMP/net.log"' || fail "no recovery by Wi-Fi restart"
+grep -q "user-activity pulse" "$TMP/net.log"
+grep -q "offline attempt=1 lid=closed scan=0 hotspot=no" "$TMP/net.log"
+grep -q "wifi off/on reason=offline attempt=2" "$TMP/net.log"
 stop_keeper
 
 echo "net tests passed"

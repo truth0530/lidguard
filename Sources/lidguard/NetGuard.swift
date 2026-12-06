@@ -35,6 +35,7 @@ import Foundation
 import SystemConfiguration
 import CoreWLAN
 import Network
+import IOKit.pwr_mgt
 
 enum NetGuard {
     /// The user's iPhone hotspot (U+2019 apostrophe, as macOS stores it).
@@ -507,6 +508,47 @@ enum NetGuard {
         return first + others + weak
     }
 
+    /// With the lid closed (clamshell, display off) macOS scans and auto-joins
+    /// far less, and Instant Hotspot is driven by user activity; opening the
+    /// lid made the hotspot appear at once. While recovering, declare local
+    /// user activity (as a key press would) so Wi-Fi and Continuity behave as
+    /// if someone were at the Mac. Released right after the attempt.
+    final class ActivityPulse {
+        private var id: IOPMAssertionID = 0
+        func begin() {
+            guard NetGuard.env["LIDGUARD_NETWORKSETUP"] == nil else {
+                NetGuard.log("user-activity pulse (test)")
+                return
+            }
+            var newID: IOPMAssertionID = 0
+            let r = IOPMAssertionDeclareUserActivity("lidguard: 네트워크 복구" as CFString,
+                                                     kIOPMUserActiveLocal, &newID)
+            if r == kIOReturnSuccess { id = newID }
+            NetGuard.log("user-activity pulse rc=\(r)")
+        }
+        func end() {
+            if id != 0 { IOPMAssertionRelease(id); id = 0 }
+        }
+    }
+
+    /// Last resort while offline: Wi-Fi off and on, which makes airportd run
+    /// a fresh full scan and auto-join (what opening the lid also triggers).
+    /// Only ever called when there is no internet anyway.
+    static func cycleWifi(reason: String) -> Bool {
+        guard let dev = wifiDevice() else { return false }
+        log("wifi off/on reason=\(reason)")
+        _ = run(networksetup, ["-setairportpower", dev, "off"], timeout: 15)
+        sleep(2)
+        return powerOnIfNeeded(dev, acceptAny: true)
+    }
+
+    /// One line for the log while offline: what the Mac can see right now.
+    static func offlineDiagnostics() -> String {
+        let air = visibleNetworks()
+        let hot = air?[hotspotSSID].map { "scan(\($0))" } ?? (probeByName(hotspotSSID) ? "by-name" : "no")
+        return "lid=\(readLidState().rawValue) scan=\(air.map { "\($0.count)" } ?? "failed") hotspot=\(hot)"
+    }
+
     /// Wi-Fi power on; if macOS auto-joins a working network, that is enough
     /// (a concurrent networksetup join fails with -3900).
     static func powerOnIfNeeded(_ dev: String, acceptAny: Bool) -> Bool {
@@ -727,6 +769,9 @@ final class NetKeeper {
         var lastSSID: String?
         var switches: [Date] = []        // every change of network, ours or not
         var frozenUntil = Date.distantPast
+        var nextCycle = Date.distantPast
+        let cycleEvery = g.intEnv("LIDGUARD_NET_CYCLE_EVERY", 300)
+        var lastLid = readLidState()
 
         while !stopFlag {
             var s = g.snapshot()
@@ -736,6 +781,8 @@ final class NetKeeper {
                 s = g.snapshot()
             }
             if s.line != lastLine { g.log("state " + s.line); lastLine = s.line }
+            let lid = readLidState()
+            if lid != lastLid { g.log("lid \(lid.rawValue)"); lastLid = lid; if lid == .open { wake.signal() } }
             publish(s, busy: false)
             if stopFlag { break }
 
@@ -771,7 +818,17 @@ final class NetKeeper {
                     var ok = false
                     publish(s, busy: true)
                     let ran = withOpLock {
+                        let pulse = NetGuard.ActivityPulse()
+                        if readLidState() == .closed { pulse.begin() }
+                        defer { pulse.end() }
+                        g.log("offline attempt=\(attempts) " + g.offlineDiagnostics())
                         ok = g.switchTo(.auto, ssid: nil, reason: "offline attempt=\(attempts)")
+                        // Still nothing after two tries: restart Wi-Fi, at most every 5 minutes.
+                        if !ok && attempts >= 2 && Date() >= nextCycle {
+                            nextCycle = Date().addingTimeInterval(TimeInterval(cycleEvery))
+                            ok = g.cycleWifi(reason: "offline attempt=\(attempts)")
+                            if !ok { ok = g.switchTo(.auto, ssid: nil, reason: "after wifi restart") }
+                        }
                     }
                     if !ran {
                         attempts -= 1  // a manual switch is running; look again soon
