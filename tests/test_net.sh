@@ -131,12 +131,18 @@ n=$(joins); sleep 3
 [ "$(joins)" = "$n" ] || fail "retried a failed upgrade too soon"
 stop_keeper
 
-# 6) minimum stay after a switch: no move until the dwell time has passed
+# 6) launch is not a switch (move right after the scans), but after a move the
+#    minimum stay holds even when a better network appears
 reset
-net rank set Office "$HOTSPOT" >/dev/null
+net rank set Home Office "$HOTSPOT" >/dev/null
 air "$HOTSPOT" -50 Office -60
-DWELL=30 keeper; sleep 3
-[ "$(joins)" = 0 ] || fail "moved inside the dwell time"
+DWELL=30 keeper
+wait_for '[ "$(last_join)" = Office ]' || fail "launch blocked the first move"
+air "$HOTSPOT" -50 Office -60 Home -50
+n=$(joins); sleep 4
+[ "$(joins)" = "$n" ] || fail "moved again inside the minimum stay"
+grep -q "upgrade-scan .*higher=\[Home(" "$TMP/net.log" || fail "no upgrade-scan record"
+grep -q "dwell-left=" "$TMP/net.log"
 stop_keeper
 
 # 7) offline: ranked networks on the air in rank order
@@ -216,12 +222,13 @@ reset
 rm -f "$TMP/net_routers"; echo 76:d5:e8:21:d9:64 >"$TMP/net_known_routers"
 net status | grep -q "ssid=$HOTSPOT"
 
-# 16) a higher-ranked network with only a fair signal (-72) never replaces a working one
+# 16) a higher-ranked network with only a fair signal (-76) never replaces a working one
 reset
 net rank set Office "$HOTSPOT" >/dev/null
-air "$HOTSPOT" -50 Office -72
+air "$HOTSPOT" -50 Office -76
 keeper; sleep 4
 [ "$(joins)" = 0 ] || fail "left a working hotspot for a fair-signal Office"
+grep -q "upgrade-scan .*higher=\[Office(-76)\] need>=-72dBm hits=-/3" "$TMP/net.log" || fail "weak signal not recorded"
 stop_keeper
 
 # 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which

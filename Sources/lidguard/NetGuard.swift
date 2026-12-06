@@ -43,7 +43,7 @@ enum NetGuard {
     static let hotspotSSID = "kwang\u{2019}s18"
     /// Weaker than this, a higher-ranked network is not worth leaving a
     /// working connection for.
-    static var upgradeMinRSSI: Int { -intEnv("LIDGUARD_NET_UPGRADE_DBM", 67) }
+    static var upgradeMinRSSI: Int { -intEnv("LIDGUARD_NET_UPGRADE_DBM", 72) }
 
     static let env = ProcessInfo.processInfo.environment
 
@@ -759,7 +759,8 @@ final class NetKeeper {
 
         var attempts = 0
         var nextAttempt = Date.distantPast
-        var lastSwitch = Date()          // count launch as a switch: no move in the first minutes
+        var lastSwitch = Date.distantPast // launch is not a switch: an already-better network is taken after the scans
+        var lastScanNote = ""
         var lastScan = Date.distantPast
         var candidate: String?           // higher-ranked network seen in the last scan
         var candidateHits = 0
@@ -854,7 +855,11 @@ final class NetKeeper {
                     wait = min(poll, scanEvery)
                     if Date().timeIntervalSince(lastScan) >= Double(scanEvery) - 0.5 {
                         lastScan = Date()
+                        // Lid closed: scans see little unless someone seems to be at the Mac.
+                        let pulse = NetGuard.ActivityPulse()
+                        if readLidState() == .closed { pulse.begin() }
                         let air = g.visibleNetworks() ?? [:]
+                        pulse.end()
                         let saved = g.wifiDevice().map { g.savedNetworks($0) } ?? []
                         let ranking = g.ranking()
                         let limit = s.rank ?? ranking.count
@@ -865,10 +870,24 @@ final class NetKeeper {
                         if let better, better != s.ssid {
                             candidateHits = better == candidate ? candidateHits + 1 : 1
                             candidate = better
+                        } else if candidateHits > 1 {
+                            candidateHits -= 1  // one missed scan does not start over
                         } else {
                             candidate = nil; candidateHits = 0
                         }
-                        let dwellOK = Date().timeIntervalSince(lastSwitch) >= Double(minDwell)
+                        let dwellLeft = max(0, Double(minDwell) - Date().timeIntervalSince(lastSwitch))
+                        let dwellOK = dwellLeft == 0
+                        // Why we move or not, whenever it changes.
+                        let seen = ranking.prefix(limit).compactMap { n -> String? in
+                            guard let r = air[n] else { return nil }
+                            var t = "\(n)(\(r)"
+                            if !saved.contains(n) { t += ",not-saved" }
+                            if (blockedUntil[n] ?? .distantPast) > Date() { t += ",blocked" }
+                            return t + ")"
+                        }
+                        let note = "upgrade-scan lid=\(readLidState().rawValue) seen=\(air.count) higher=[\(seen.joined(separator: " "))] need>=\(g.upgradeMinRSSI)dBm hits=\(candidate.map { "\($0):\(candidateHits)" } ?? "-")/\(upgradeHits) dwell-left=\(Int(dwellLeft))s"
+                        let noteKey = note.replacingOccurrences(of: #"\(-\d+"#, with: "(", options: .regularExpression)
+                        if noteKey != lastScanNote || candidate != nil { g.log(note); lastScanNote = noteKey }
                         // Move up only for a strong signal seen in several scans in a
                         // row; a weak higher-ranked network never replaces a working one.
                         if let target = candidate, candidateHits >= upgradeHits, dwellOK {
