@@ -13,7 +13,7 @@ mkdir -p "$MACOS" "$RES" "$DIST/Contents"
 swiftc -O -parse-as-library \
   -sdk "$SDK" \
   -target arm64-apple-macos12 \
-  -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration -framework CoreWLAN \
+  -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration -framework CoreWLAN -framework Network -framework CoreLocation \
   -Xlinker -dead_strip \
   "$ROOT"/Sources/lidguard/*.swift \
   -o "$MACOS/lidguard"

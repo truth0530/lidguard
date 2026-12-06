@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.9.1</string>
+	<string>1.9.2</string>
 	<key>CFBundleVersion</key>
-	<string>23</string>
+	<string>24</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>LSUIElement</key>
@@ -26,6 +26,10 @@
 	<true/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>지금 붙어 있는 와이파이 이름을 읽어 네트워크 우선순위대로 전환하는 데만 씁니다. 위치는 저장하거나 보내지 않습니다.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>지금 붙어 있는 와이파이 이름을 읽어 네트워크 우선순위대로 전환하는 데만 씁니다. 위치는 저장하거나 보내지 않습니다.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

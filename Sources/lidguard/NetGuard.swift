@@ -1,33 +1,47 @@
-// Hotspot keeper: `lidguard --net <status|connect|watch|start|stop|learn>`.
+// Network keeper (1.9.2). Runs inside the menu bar app while it is open and
+// stops with it. `lidguard --net …` is the one-shot command for agents
+// (voice Claude via herdr): status, auto, hotspot, wifi [SSID], rank.
 //
-// Runs as the logged-in user (no admin rights, no prompts), separately from
-// the GUI and the root watchdog, so it keeps working with the lid closed and
-// can be started, stopped and queried from a terminal or another agent.
+// Why: the MacBook rides in a bag with the lid closed and is driven by voice
+// over herdr. When the connection drops (elevator, flaky hotspot) nobody can
+// reach the Mac to reconnect it, and when the user arrives at home or the
+// office the phone hotspot should be let go. So, with no human and no prompts:
+//   1. The user ranks saved networks (net_ranking, one SSID per line, best
+//      first; default: the iPhone hotspot only).
+//   2. Always sit on the highest-ranked network on the air. While online on a
+//      lower one, move up when a higher one has been seen in two scans in a
+//      row, the current network has been held for a while, and that target
+//      has not failed recently. If the target has no internet, go straight
+//      back (the radio cannot test a network without joining it).
+//   3. Internet gone: try ranked networks on the air in rank order, then any
+//      other saved network on the air in macOS's order, to stay online.
+//   4. A manual `hotspot` / `wifi` switch is held for 30 minutes (net_pin)
+//      before ranking takes over again; `auto` clears it.
+// Only saved networks are joined. Their order and auto-join settings in macOS
+// are never edited. No admin rights: everything runs as the user.
 //
-// Rule (1.9.1): staying online comes first. While the current connection
-// reaches the internet nothing is changed. When it stops, the keeper switches
-// to a visible saved network that works: the hotspot first, then the other
-// saved Wi-Fi networks in macOS's preferred order. It never forces a working
-// Wi-Fi connection over to the hotspot. Only saved networks are joined; their
-// order and auto-join settings are never edited.
-//
-// The current SSID is hidden from processes without Location permission, so
-// the status line tells the hotspot apart by its router hardware address
-// (`NetworkSignature`), recorded after joining the hotspot or by `learn`.
+// The current SSID is visible only with Location permission (asked once from
+// the panel). Without it the network is recognised by its router hardware
+// address (`NetworkSignature`), recorded with the SSID after each join.
 //
 // Test hooks (environment): LIDGUARD_NETWORKSETUP, LIDGUARD_CURL,
-// LIDGUARD_NET_DIR, LIDGUARD_NET_POLL, LIDGUARD_NET_BACKOFF (comma list),
-// LIDGUARD_NET_COOLDOWN, LIDGUARD_NET_JOIN_WAIT, LIDGUARD_NET_AUTOJOIN_WAIT,
-// LIDGUARD_NET_RECHECK, LIDGUARD_FAKE_NET_SIG_FILE, LIDGUARD_FAKE_SCAN_FILE.
+// LIDGUARD_NET_DIR, LIDGUARD_NET_POLL, LIDGUARD_NET_OFFLINE_POLL,
+// LIDGUARD_NET_RECHECK, LIDGUARD_NET_BACKOFF, LIDGUARD_NET_COOLDOWN,
+// LIDGUARD_NET_JOIN_WAIT, LIDGUARD_NET_AUTOJOIN_WAIT, LIDGUARD_NET_SCAN_EVERY,
+// LIDGUARD_NET_MIN_DWELL, LIDGUARD_NET_UPGRADE_BACKOFF, LIDGUARD_NET_PIN,
+// LIDGUARD_FAKE_NET_SIG_FILE, LIDGUARD_FAKE_SCAN_FILE, LIDGUARD_FAKE_SSID_FILE.
 
 import Foundation
 import SystemConfiguration
 import CoreWLAN
+import Network
 
 enum NetGuard {
-    /// The preferred network. The apostrophe is U+2019, exactly as macOS
-    /// stores it in the preferred network list.
+    /// The user's iPhone hotspot (U+2019 apostrophe, as macOS stores it).
+    /// Default ranking when none is saved, and the target of `hotspot`.
     static let hotspotSSID = "kwang\u{2019}s18"
+    /// Weaker than this, a higher-ranked network is not worth moving to.
+    static let upgradeMinRSSI = -78
 
     static let env = ProcessInfo.processInfo.environment
 
@@ -36,78 +50,152 @@ enum NetGuard {
         return NSHomeDirectory() + "/Library/Application Support/lidguard"
     }
     static var logPath: String { dir + "/net.log" }
-    static var pidPath: String { dir + "/net.pid" }
-    static var lockPath: String { dir + "/net.lock" }
-    static var knownPath: String { dir + "/net_known_routers" }
-    static var stopPath: String { dir + "/net_stop" }
-
+    static var keeperLockPath: String { dir + "/net.keeper.lock" }
+    static var opLockPath: String { dir + "/net.op.lock" }
+    static var rankingPath: String { dir + "/net_ranking" }
+    static var routersPath: String { dir + "/net_routers" }
+    static var legacyKnownPath: String { dir + "/net_known_routers" }
+    static var pinPath: String { dir + "/net_pin" }
     static var networksetup: String { env["LIDGUARD_NETWORKSETUP"] ?? "/usr/sbin/networksetup" }
-    static var curl: String { env["LIDGUARD_CURL"] ?? "/usr/bin/curl" }
 
     static func intEnv(_ key: String, _ def: Int) -> Int {
         if let v = env[key], let n = Int(v), n >= 0 { return n }
         return def
     }
+    static func listEnv(_ key: String, _ def: [Int]) -> [Int] {
+        guard let v = env[key] else { return def }
+        let l = v.split(separator: ",").compactMap { Int($0) }
+        return l.isEmpty ? def : l
+    }
 
-    // MARK: entry
+    static func ensureDir() {
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+    }
+
+    // MARK: command line
 
     static func main(_ rawArgs: [String]) -> Int32 {
         let args = Array(rawArgs.dropFirst())  // drop "--net"
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
+        ensureDir()
         switch args.first ?? "status" {
         case "status":
             let s = snapshot()
-            print(s.line + " watcher=" + watcherState())
-            return s.healthy ? 0 : 1
+            var extra = " keeper=" + (keeperRunning() ? "running" : "stopped")
+            if let p = activePin() { extra += " pin=\(p)" }
+            print(s.line + extra + " · " + s.korean)
+            return s.online ? 0 : 1
         case "auto", "connect":
+            clearPin()
             return switchCommand(.auto, ssid: nil)
         case "hotspot":
             return switchCommand(.hotspot, ssid: nil)
         case "wifi":
             return switchCommand(.wifi, ssid: args.count > 1 ? args[1] : nil)
-        case "watch":
-            return watch()
-        case "start":
-            if let pid = runningWatcher() {
-                print("already-running pid=\(pid)")
-                return 0
-            }
-            unlink(stopPath)
-            let rc = Watchdog.spawnDetachedTo(["--net", "watch"], log: logPath)
-            if rc == 0 {
-                // Give the child a moment to take the lock and write its pid.
-                for _ in 0..<20 {
-                    if let pid = runningWatcher() { print("started pid=\(pid)"); return 0 }
-                    usleep(100_000)
+        case "rank":
+            if args.count > 1 && args[1] == "set" {
+                let list = Array(args.dropFirst(2))
+                let saved = wifiDevice().map { savedNetworks($0) } ?? []
+                let unsaved = list.filter { !saved.contains($0) }
+                if !unsaved.isEmpty {
+                    print("rank-failed: 저장되지 않은 네트워크 \(unsaved.joined(separator: ", "))")
+                    return 1
                 }
+                saveRanking(list)
+                log("ranking set: " + list.joined(separator: " > "))
             }
-            print("start-failed")
-            return 1
-        case "stop":
-            FileManager.default.createFile(atPath: stopPath, contents: Data())
-            if let pid = runningWatcher() {
-                kill(pid, SIGTERM)
-                print("stopped pid=\(pid)")
-            } else {
-                print("not-running")
-            }
+            for (i, n) in ranking().enumerated() { print("\(i + 1). \(n)") }
             return 0
         case "learn":
+            // Record the current router as this SSID (default: the hotspot).
             let s = snapshot()
+            let name = args.count > 1 ? args[1] : hotspotSSID
             guard s.onWifi, let r = s.router else {
                 print("learn-failed: Wi-Fi가 기본 경로가 아니거나 라우터 주소가 없습니다")
                 return 1
             }
-            remember(router: r)
-            log("learn router=\(r)")
-            print("learned router=\(r)")
+            remember(router: r, ssid: name)
+            log("learn router=\(r) ssid=\(name)")
+            print("learned router=\(r) ssid=\(name)")
+            return 0
+        case "watch":
+            // Headless keeper, for tests. The app runs the same keeper.
+            // Block SIGTERM/SIGINT before any thread starts, then wait for one.
+            var set = sigset_t()
+            sigemptyset(&set)
+            sigaddset(&set, SIGTERM)
+            sigaddset(&set, SIGINT)
+            pthread_sigmask(SIG_BLOCK, &set, nil)
+            let k = NetKeeper()
+            guard k.start() else { print("already-running"); return 0 }
+            var sig: Int32 = 0
+            sigwait(&set, &sig)
+            k.stop()
+            return 0
+        case "start", "stop":
+            print("감시는 잠자기 방지 앱 안에서 돕니다. 앱을 켜면 시작하고 끄면 멈춥니다 (패널의 자동 전환 체크).")
             return 0
         default:
             FileHandle.standardError.write(
-                "usage: lidguard --net status|auto|hotspot|wifi [SSID]|watch|start|stop|learn\n".data(using: .utf8)!)
+                "usage: lidguard --net status|auto|hotspot|wifi [SSID]|rank [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
             return 2
         }
+    }
+
+    // MARK: ranking, routers, pin
+
+    static func ranking() -> [String] {
+        guard let s = try? String(contentsOfFile: rankingPath, encoding: .utf8) else { return [hotspotSSID] }
+        return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    }
+
+    static func saveRanking(_ list: [String]) {
+        var seen = Set<String>()
+        let clean = list.filter { !$0.isEmpty && seen.insert($0).inserted }
+        try? (clean.joined(separator: "\n") + "\n").write(toFile: rankingPath, atomically: true, encoding: .utf8)
+    }
+
+    static func rank(of ssid: String?) -> Int? {
+        guard let ssid else { return nil }
+        return ranking().firstIndex(of: ssid)
+    }
+
+    /// router hardware address → SSID, learned at each successful join.
+    static func routerMap() -> [String: String] {
+        var map: [String: String] = [:]
+        if let s = try? String(contentsOfFile: routersPath, encoding: .utf8) {
+            for line in s.split(separator: "\n") {
+                let p = line.split(separator: "\t", maxSplits: 1).map(String.init)
+                if p.count == 2 { map[p[0].lowercased()] = p[1] }
+            }
+        }
+        // 1.9.0/1.9.1 recorded only the hotspot's routers.
+        if let s = try? String(contentsOfFile: legacyKnownPath, encoding: .utf8) {
+            for r in s.split(separator: "\n") where map[String(r).lowercased()] == nil {
+                map[String(r).lowercased()] = hotspotSSID
+            }
+        }
+        return map
+    }
+
+    static func remember(router: String, ssid: String) {
+        var map = routerMap()
+        guard map[router] != ssid else { return }
+        map[router] = ssid
+        let body = map.keys.sorted().map { "\($0)\t\(map[$0]!)" }.joined(separator: "\n") + "\n"
+        try? body.write(toFile: routersPath, atomically: true, encoding: .utf8)
+    }
+
+    static func setPin(_ ssid: String) {
+        let until = Int(Date().timeIntervalSince1970) + intEnv("LIDGUARD_NET_PIN", 1800)
+        try? "\(ssid)\t\(until)\n".write(toFile: pinPath, atomically: true, encoding: .utf8)
+    }
+    static func clearPin() { unlink(pinPath) }
+    static func activePin() -> String? {
+        guard let s = try? String(contentsOfFile: pinPath, encoding: .utf8) else { return nil }
+        let p = s.trimmingCharacters(in: .newlines).split(separator: "\t").map(String.init)
+        guard p.count == 2, let until = Int(p[1]), until > Int(Date().timeIntervalSince1970) else { return nil }
+        return p[0]
     }
 
     // MARK: observation
@@ -117,19 +205,30 @@ enum NetGuard {
         var wifiPower: Bool
         var onWifi: Bool       // the Wi-Fi device carries the default route
         var router: String?    // router hardware address on that route
-        var known: Bool        // router recorded as the hotspot's
+        var ssid: String?      // Location permission, or learned router → SSID
+        var rank: Int?         // index in the ranking, nil = unranked/unknown
         var online: Bool
 
-        var healthy: Bool { online }
-        var hasKnownRouters: Bool
-
+        var isHotspot: Bool { ssid == NetGuard.hotspotSSID }
+        var kind: String {
+            if !wifiPower { return "wifi-off" }
+            if !onWifi { return "not-on-wifi" }
+            return isHotspot ? "hotspot" : "wifi"
+        }
         var line: String {
+            "online=\(online ? "yes" : "no") network=\(kind)\(ssid.map { " ssid=\($0)" } ?? "") rank=\(rank.map { "\($0 + 1)" } ?? "-") router=\(router ?? "-") wifi=\(wifiDevice ?? "-")"
+        }
+        /// One line for people (voice).
+        var korean: String {
             let net: String
-            if !wifiPower { net = "wifi-off" }
-            else if !onWifi { net = "not-on-wifi" }
-            else if known { net = "hotspot" }
-            else { net = "wifi" }
-            return "online=\(online ? "yes" : "no") network=\(net) router=\(router ?? "-") wifi=\(wifiDevice ?? "-")"
+            switch kind {
+            case "wifi-off": net = "와이파이 꺼짐"
+            case "not-on-wifi": net = "와이파이가 아닌 연결"
+            case "hotspot": net = "핫스팟(\(NetGuard.hotspotSSID))"
+            default: net = "와이파이" + (ssid.map { "(\($0))" } ?? "")
+            }
+            let r = rank.map { " · \($0 + 1)순위" } ?? (onWifi ? " · 순위 밖" : "")
+            return "\(net)\(r), 인터넷 \(online ? "됨" : "안 됨")"
         }
     }
 
@@ -138,11 +237,12 @@ enum NetGuard {
         let power = dev.map { wifiPower($0) } ?? false
         let (primaryIf, router) = primaryRoute()
         let onWifi = dev != nil && primaryIf == dev
-        let known = knownRouters()
         let r = onWifi ? router : nil
-        return Snapshot(wifiDevice: dev, wifiPower: power, onWifi: onWifi, router: r,
-                        known: r.map { known.contains($0) } ?? false,
-                        online: internetOK(), hasKnownRouters: !known.isEmpty)
+        var ssid = onWifi ? currentSSID() : nil
+        if let ssid, let r { remember(router: r, ssid: ssid) }
+        if ssid == nil, let r { ssid = routerMap()[r] }
+        return Snapshot(wifiDevice: dev, wifiPower: power, onWifi: onWifi, router: r, ssid: ssid,
+                        rank: rank(of: ssid), online: internetOK())
     }
 
     static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 40) -> (Int32, String) {
@@ -160,17 +260,24 @@ enum NetGuard {
         return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static var cachedDevice: String??
+    /// Tests swap networksetup; then every Wi-Fi read goes through it too.
+    static var fakeWifi: Bool { env["LIDGUARD_NETWORKSETUP"] != nil }
+
+    private static var cachedDevice: String??
     static func wifiDevice() -> String? {
         if let c = cachedDevice { return c }
-        let (_, out) = run(networksetup, ["-listallhardwareports"], timeout: 10)
         var found: String?
-        var sawWifi = false
-        for line in out.split(separator: "\n") {
-            if line.hasPrefix("Hardware Port:") { sawWifi = line.contains("Wi-Fi") || line.contains("AirPort") }
-            else if sawWifi, line.hasPrefix("Device:") {
-                found = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
-                break
+        if !fakeWifi, let name = CWWiFiClient.shared().interface()?.interfaceName {
+            found = name
+        } else {
+            let (_, out) = run(networksetup, ["-listallhardwareports"], timeout: 10)
+            var sawWifi = false
+            for line in out.split(separator: "\n") {
+                if line.hasPrefix("Hardware Port:") { sawWifi = line.contains("Wi-Fi") || line.contains("AirPort") }
+                else if sawWifi, line.hasPrefix("Device:") {
+                    found = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
+                    break
+                }
             }
         }
         cachedDevice = .some(found)
@@ -178,8 +285,18 @@ enum NetGuard {
     }
 
     static func wifiPower(_ dev: String) -> Bool {
+        if !fakeWifi, let i = CWWiFiClient.shared().interface(withName: dev) { return i.powerOn() }
         let (_, out) = run(networksetup, ["-getairportpower", dev], timeout: 10)
         return out.hasSuffix(": On") || out.hasSuffix(" On")
+    }
+
+    static func currentSSID() -> String? {
+        if let f = env["LIDGUARD_FAKE_SSID_FILE"] {
+            let s = (try? String(contentsOfFile: f, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return s?.isEmpty == false ? s : nil
+        }
+        if fakeWifi { return nil }
+        return CWWiFiClient.shared().interface()?.ssid()  // nil without Location permission
     }
 
     /// (primary interface, router hardware address) from SystemConfiguration.
@@ -221,31 +338,81 @@ enum NetGuard {
         return nil
     }
 
-    /// HTTPS by hostname (works over NAT64/CLAT right after a reconnect).
+    private static let probeSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 5
+        c.timeoutIntervalForResource = 6
+        c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+
+    /// Real internet, not a login page: Apple's check page must say Success.
+    /// HTTPS by hostname works over NAT64/CLAT right after a reconnect; a
+    /// captive portal breaks TLS and counts as offline.
     static func internetOK() -> Bool {
-        let (rc, out) = run(curl, ["-sS", "-I", "-m", "5", "-o", "/dev/null", "-w", "%{http_code}",
-                                   "https://captive.apple.com/hotspot-detect.html"], timeout: 8)
-        return rc == 0 && out.hasPrefix("2")
+        if let curl = env["LIDGUARD_CURL"] {
+            let (rc, out) = run(curl, ["-sS", "-m", "5", "https://captive.apple.com/hotspot-detect.html"], timeout: 8)
+            return rc == 0 && out.contains("Success")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        let url = URL(string: "https://captive.apple.com/hotspot-detect.html")!
+        let task = probeSession.dataTask(with: url) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+               String(decoding: data, as: UTF8.self).contains("Success") { ok = true }
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 7) == .timedOut { task.cancel(); return false }
+        return ok
     }
 
-    static func knownRouters() -> Set<String> {
-        guard let s = try? String(contentsOfFile: knownPath, encoding: .utf8) else { return [] }
-        return Set(s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+    /// Saved networks in macOS's preferred order.
+    static func savedNetworks(_ dev: String) -> [String] {
+        if !fakeWifi, let profiles = CWWiFiClient.shared().interface(withName: dev)?
+            .configuration()?.networkProfiles.array as? [CWNetworkProfile] {
+            return profiles.compactMap { $0.ssid }
+        }
+        let (_, out) = run(networksetup, ["-listpreferredwirelessnetworks", dev], timeout: 10)
+        return out.split(separator: "\n").filter { $0.hasPrefix("\t") }
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    static func remember(router: String) {
-        var k = knownRouters()
-        guard !k.contains(router) else { return }
-        k.insert(router)
-        try? (k.sorted().joined(separator: "\n") + "\n").write(toFile: knownPath, atomically: true, encoding: .utf8)
+    /// SSID → strongest RSSI on the air now, or nil when the scan failed.
+    static func visibleNetworks() -> [String: Int]? {
+        if let f = env["LIDGUARD_FAKE_SCAN_FILE"] {
+            // "SSID" or "SSID<TAB>RSSI" per line.
+            guard let s = try? String(contentsOfFile: f, encoding: .utf8) else { return nil }
+            var out: [String: Int] = [:]
+            for line in s.split(separator: "\n") where !line.isEmpty {
+                let p = line.split(separator: "\t").map(String.init)
+                out[p[0]] = p.count > 1 ? Int(p[1]) ?? -60 : -60
+            }
+            return out
+        }
+        guard let iface = CWWiFiClient.shared().interface(),
+              let nets = try? iface.scanForNetworks(withSSID: nil) else { return nil }
+        var out: [String: Int] = [:]
+        for n in nets {
+            guard let s = n.ssid else { continue }
+            out[s] = max(out[s] ?? Int.min, n.rssiValue)
+        }
+        // Names hidden (no Location access) is not "nothing on the air".
+        return out.isEmpty && !nets.isEmpty ? nil : out
     }
 
-    // MARK: action
+    // MARK: actions
 
     static func log(_ msg: String) {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         let line = "\(f.string(from: Date())) \(msg)\n"
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
+           let size = attrs[.size] as? Int, size > 1_000_000 {
+            unlink(logPath + ".1")
+            rename(logPath, logPath + ".1")
+        }
         if let h = FileHandle(forWritingAtPath: logPath) {
             h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
         } else {
@@ -256,44 +423,35 @@ enum NetGuard {
 
     enum Mode: String { case auto, hotspot, wifi }
 
-    /// Saved networks in macOS's preferred order.
-    static func savedNetworks(_ dev: String) -> [String] {
-        let (_, out) = run(networksetup, ["-listpreferredwirelessnetworks", dev], timeout: 10)
-        return out.split(separator: "\n").filter { $0.hasPrefix("\t") }
-            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-    }
+    /// Recently failed networks go to the back of the line (in-process memory).
+    static var recentFailures: [String: Date] = [:]
 
-    /// SSIDs on the air now, or nil when the scan failed.
-    static func visibleNetworks() -> Set<String>? {
-        if let f = env["LIDGUARD_FAKE_SCAN_FILE"] {
-            guard let s = try? String(contentsOfFile: f, encoding: .utf8) else { return nil }
-            return Set(s.split(separator: "\n").map(String.init).filter { !$0.isEmpty })
-        }
-        guard let iface = CWWiFiClient.shared().interface(),
-              let nets = try? iface.scanForNetworks(withSSID: nil) else { return nil }
-        let names = Set(nets.compactMap { $0.ssid })
-        // Names hidden (no Location access) is not "nothing on the air".
-        return names.isEmpty && !nets.isEmpty ? nil : names
-    }
-
-    /// Networks to try, best first. Only saved networks.
+    /// Networks to try, best first: ranked ones on the air in rank order, then
+    /// other saved ones on the air in macOS's order. Only saved networks.
     static func candidates(_ mode: Mode, ssid: String?, dev: String) -> [String] {
         let saved = savedNetworks(dev)
+        let ranked = ranking().filter { saved.contains($0) || $0 == hotspotSSID }
         var list: [String]
         switch mode {
         case .hotspot: list = [hotspotSSID]
         case .wifi:
             if let want = ssid { list = saved.contains(want) ? [want] : [] }
-            else { list = saved.filter { $0 != hotspotSSID } }
-        case .auto: list = [hotspotSSID] + saved.filter { $0 != hotspotSSID }
+            else { list = (ranked + saved).filter { $0 != hotspotSSID } }
+        case .auto: list = ranked + saved
         }
+        var seen = Set<String>()
+        list = list.filter { seen.insert($0).inserted }
         if mode != .hotspot { list = list.filter { saved.contains($0) } }
-        if let seen = visibleNetworks() {
-            list = list.filter { seen.contains($0) }
+        if let air = visibleNetworks() {
+            list = list.filter { air[$0] != nil }
         } else {
             list = Array(list.prefix(4))  // no scan: try only the top few
         }
-        return list
+        // Keep the order, but push networks that failed in the last 10 minutes back.
+        let cutoff = Date().addingTimeInterval(-600)
+        let fresh = list.filter { (recentFailures[$0] ?? .distantPast) < cutoff }
+        let stale = list.filter { (recentFailures[$0] ?? .distantPast) >= cutoff }
+        return fresh + stale
     }
 
     /// Wi-Fi power on; if macOS auto-joins a working network, that is enough
@@ -323,18 +481,21 @@ enum NetGuard {
         // networksetup can exit 0 on failure; its message is the real result.
         let failed = rc != 0 || out.range(of: #"(?i)could not|failed|error|not find"#, options: .regularExpression) != nil
         log("join ssid=\(ssid) reason=\(reason) rc=\(rc)\(out.isEmpty ? "" : " out=\(out)")")
-        if failed { return false }
-        let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 30)
+        if failed { recentFailures[ssid] = Date(); return false }
+        let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
         var waited = 0
         while waited <= wait {
-            let s = snapshot()
-            if s.online {
-                if ssid == hotspotSSID, s.onWifi, let r = s.router { remember(router: r) }
-                log(String(format: "joined %@ online after %.1fs router=%@", ssid, Date().timeIntervalSince(start), s.router ?? "-"))
+            let (iface, router) = primaryRoute()
+            if internetOK() {
+                // networksetup just put us on `ssid`: remember its router.
+                if iface == dev, let router { remember(router: router, ssid: ssid) }
+                recentFailures[ssid] = nil
+                log(String(format: "joined %@ online after %.1fs router=%@", ssid, Date().timeIntervalSince(start), router ?? "-"))
                 return true
             }
             sleep(2); waited += 2
         }
+        recentFailures[ssid] = Date()
         log("joined \(ssid) but still offline after \(wait)s")
         return false
     }
@@ -351,99 +512,237 @@ enum NetGuard {
         return false
     }
 
-    /// For other agents. auto: change nothing while online. hotspot / wifi:
-    /// manual switch, skipped when already there and online.
+    /// For agents. auto: change nothing while online. hotspot / wifi: manual
+    /// switch, held for 30 minutes; skipped when already there and online.
     static func switchCommand(_ mode: Mode, ssid: String?) -> Int32 {
         let s = snapshot()
         let already: Bool
         switch mode {
         case .auto: already = s.online
-        case .hotspot: already = s.online && s.known
-        case .wifi: already = s.online && s.onWifi && !s.known && ssid == nil
+        case .hotspot: already = s.online && s.isHotspot
+        case .wifi: already = s.online && s.onWifi && !s.isHotspot && (ssid == nil || ssid == s.ssid)
         }
         if already {
-            print("already " + s.line)
+            if mode != .auto, let cur = s.ssid { setPin(cur) }
+            print("already " + s.line + " · " + s.korean)
             return 0
         }
+        // One switch at a time: wait for the app's keeper if it is mid-switch.
+        let fd = open(opLockPath, O_RDWR | O_CREAT, 0o600)
+        if fd >= 0 { flock(fd, LOCK_EX) }
+        defer { if fd >= 0 { flock(fd, LOCK_UN); close(fd) } }
         log("\(mode.rawValue) requested\(ssid.map { " ssid=\($0)" } ?? ""): " + s.line)
-        let ok = switchTo(mode, ssid: ssid, reason: "manual-\(mode.rawValue)")
+        var ok = switchTo(mode, ssid: ssid, reason: "manual-\(mode.rawValue)")
+        if !ok && mode != .auto && !snapshot().online {
+            // A manual switch must not leave the Mac offline.
+            log("manual \(mode.rawValue) failed and offline: falling back to auto")
+            _ = switchTo(.auto, ssid: nil, reason: "manual-fallback")
+        }
         let after = snapshot()
-        print((ok ? "connected " : "failed ") + after.line)
+        if mode == .auto { ok = after.online }
+        if ok, mode != .auto, let cur = after.ssid { setPin(cur) }
+        print((ok ? "connected " : "failed ") + after.line + " · " + after.korean)
         return ok ? 0 : 1
     }
 
-    static func runningWatcher() -> pid_t? {
-        guard let s = try? String(contentsOfFile: pidPath, encoding: .utf8),
-              let pid = pid_t(s.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0 else { return nil }
-        // The lock tells a live watcher from a stale pid file.
-        let fd = open(lockPath, O_RDONLY)
-        guard fd >= 0 else { return nil }
+    static func keeperRunning() -> Bool {
+        let fd = open(keeperLockPath, O_RDONLY)
+        guard fd >= 0 else { return false }
         defer { close(fd) }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return nil }
-        return kill(pid, 0) == 0 || errno == EPERM ? pid : nil
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+        return true
     }
+}
 
-    static func watcherState() -> String {
-        runningWatcher().map { "running(pid=\($0))" } ?? "stopped"
-    }
+/// The automatic keeper. One per Mac (lock file); the app owns it.
+final class NetKeeper {
+    /// Called on the main queue after each check: (snapshot, busy).
+    var onUpdate: ((NetGuard.Snapshot, Bool) -> Void)?
 
-    // MARK: watch loop
+    private let wake = DispatchSemaphore(value: 0)
+    private var stopFlag = false
+    private var lockFD: Int32 = -1
+    private var pathMonitor: NWPathMonitor?
+    private var thread: Thread?
+    private(set) var last: NetGuard.Snapshot?
 
-    static var stopRequested = false
-
-    static func watch() -> Int32 {
-        let fd = open(lockPath, O_RDWR | O_CREAT, 0o600)
+    /// false when another keeper already holds the lock.
+    @discardableResult
+    func start() -> Bool {
+        NetGuard.ensureDir()
+        let fd = open(NetGuard.keeperLockPath, O_RDWR | O_CREAT, 0o600)
         guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-            print("already-running")
-            return 0
+            if fd >= 0 { close(fd) }
+            return false
         }
-        try? "\(getpid())\n".write(toFile: pidPath, atomically: true, encoding: .utf8)
-        signal(SIGTERM) { _ in NetGuard.stopRequested = true }
-        signal(SIGINT) { _ in NetGuard.stopRequested = true }
-        let poll = max(1, intEnv("LIDGUARD_NET_POLL", 10))
-        let recheck = intEnv("LIDGUARD_NET_RECHECK", 3)
-        let backoff = (env["LIDGUARD_NET_BACKOFF"] ?? "5,10,20,40,80")
-            .split(separator: ",").compactMap { Int($0) }
-        let cooldown = intEnv("LIDGUARD_NET_COOLDOWN", 120)
-        log("watch start pid=\(getpid()) rule=online-first prefer=\(hotspotSSID) poll=\(poll)s backoff=\(backoff) cooldown=\(cooldown)s")
+        lockFD = fd
+        stopFlag = false
+        if !NetGuard.fakeWifi {
+            // Route changes wake the loop at once instead of waiting for the next poll.
+            let m = NWPathMonitor()
+            m.pathUpdateHandler = { [weak self] _ in self?.wake.signal() }
+            m.start(queue: DispatchQueue(label: "lidguard.net.path"))
+            pathMonitor = m
+        }
+        let t = Thread { [weak self] in self?.loop() }
+        t.name = "lidguard.net"
+        t.qualityOfService = .utility
+        thread = t
+        t.start()
+        return true
+    }
+
+    func stop() {
+        stopFlag = true
+        wake.signal()
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        for _ in 0..<50 where thread?.isFinished == false { usleep(100_000) }
+        if lockFD >= 0 { flock(lockFD, LOCK_UN); close(lockFD); lockFD = -1 }
+    }
+
+    /// Check now (panel opened, ranking changed).
+    func poke() { wake.signal() }
+
+    private func sleepInterruptible(_ seconds: Int) {
+        _ = wake.wait(timeout: .now() + .seconds(max(1, seconds)))
+    }
+
+    private func publish(_ s: NetGuard.Snapshot, busy: Bool) {
+        last = s
+        guard let cb = onUpdate else { return }
+        DispatchQueue.main.async { cb(s, busy) }
+    }
+
+    /// Run `body` holding the switch lock; false when a manual switch holds it.
+    private func withOpLock(_ body: () -> Void) -> Bool {
+        let fd = open(NetGuard.opLockPath, O_RDWR | O_CREAT, 0o600)
+        guard fd >= 0 else { body(); return true }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }
+        body()
+        flock(fd, LOCK_UN)
+        return true
+    }
+
+    private func loop() {
+        let g = NetGuard.self
+        let poll = max(1, g.intEnv("LIDGUARD_NET_POLL", 60))
+        let offlinePoll = max(1, g.intEnv("LIDGUARD_NET_OFFLINE_POLL", 5))
+        let recheck = g.intEnv("LIDGUARD_NET_RECHECK", 3)
+        let backoff = g.listEnv("LIDGUARD_NET_BACKOFF", [5, 10, 20, 40])
+        let cooldown = g.intEnv("LIDGUARD_NET_COOLDOWN", 60)
+        let scanEvery = max(1, g.intEnv("LIDGUARD_NET_SCAN_EVERY", 60))
+        let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 180)
+        let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [300, 600, 1200, 1800])
+        g.log("keeper start pid=\(getpid()) ranking=\(g.ranking().joined(separator: " > ")) scan=\(scanEvery)s dwell=\(minDwell)s")
 
         var attempts = 0
         var nextAttempt = Date.distantPast
+        var lastSwitch = Date()          // count launch as a switch: no move in the first minutes
+        var lastScan = Date.distantPast
+        var candidate: String?           // higher-ranked network seen in the last scan
+        var candidateHits = 0
+        var blockedUntil: [String: Date] = [:]
+        var upgradeFails: [String: Int] = [:]
         var lastLine = ""
 
-        while !stopRequested && !FileManager.default.fileExists(atPath: stopPath) {
-            var s = snapshot()
-            if s.line != lastLine { log("state " + s.line); lastLine = s.line }
-
-            if !s.online && recheck > 0 {
+        while !stopFlag {
+            var s = g.snapshot()
+            if !s.online && recheck > 0 && !stopFlag {
                 // One quick recheck so a single dropped probe does not switch.
-                sleep(UInt32(recheck))
-                s = snapshot()
+                sleepInterruptible(recheck)
+                s = g.snapshot()
             }
-            if s.online {
-                if attempts > 0 { log("recovered after \(attempts) attempt(s)") }
+            if s.line != lastLine { g.log("state " + s.line); lastLine = s.line }
+            publish(s, busy: false)
+            if stopFlag { break }
+
+            var wait = poll
+            if !s.online {
+                wait = offlinePoll
+                candidate = nil; candidateHits = 0
+                if Date() >= nextAttempt {
+                    attempts += 1
+                    var ok = false
+                    publish(s, busy: true)
+                    let ran = withOpLock {
+                        ok = g.switchTo(.auto, ssid: nil, reason: "offline attempt=\(attempts)")
+                    }
+                    if !ran {
+                        attempts -= 1  // a manual switch is running; look again soon
+                    } else if ok {
+                        attempts = 0; nextAttempt = .distantPast; lastLine = ""
+                        lastSwitch = Date(); wait = 1
+                    } else if attempts >= backoff.count {
+                        g.log("nothing worked after \(attempts) attempts; next try in \(cooldown)s")
+                        nextAttempt = Date().addingTimeInterval(TimeInterval(cooldown))
+                        attempts = 0
+                    } else {
+                        let w = backoff[min(attempts - 1, backoff.count - 1)]
+                        g.log("retry in \(w)s")
+                        nextAttempt = Date().addingTimeInterval(TimeInterval(w))
+                    }
+                }
+            } else {
+                if attempts > 0 { g.log("recovered after \(attempts) attempt(s)") }
                 attempts = 0; nextAttempt = .distantPast
-            } else if Date() >= nextAttempt {
-                attempts += 1
-                if switchTo(.auto, ssid: nil, reason: "offline attempt=\(attempts)") {
-                    attempts = 0; nextAttempt = .distantPast; lastLine = ""
-                } else if attempts >= backoff.count {
-                    log("giving up for \(cooldown)s after \(attempts) attempts")
-                    nextAttempt = Date().addingTimeInterval(TimeInterval(cooldown))
-                    attempts = 0
+                let pinned = g.activePin().map { $0 == s.ssid } ?? false
+                if s.onWifi && s.rank != 0 && !pinned {
+                    // Not on the top-ranked network: look for a better one.
+                    wait = min(poll, scanEvery)
+                    if Date().timeIntervalSince(lastScan) >= Double(scanEvery) - 0.5 {
+                        lastScan = Date()
+                        let air = g.visibleNetworks() ?? [:]
+                        let saved = g.wifiDevice().map { g.savedNetworks($0) } ?? []
+                        let ranking = g.ranking()
+                        let limit = s.rank ?? ranking.count
+                        let better = ranking.prefix(limit).first {
+                            (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (saved.contains($0))
+                                && (blockedUntil[$0] ?? .distantPast) <= Date()
+                        }
+                        if let better, better != s.ssid {
+                            candidateHits = better == candidate ? candidateHits + 1 : 1
+                            candidate = better
+                        } else {
+                            candidate = nil; candidateHits = 0
+                        }
+                        let dwellOK = Date().timeIntervalSince(lastSwitch) >= Double(minDwell)
+                        if let target = candidate, candidateHits >= 2, dwellOK {
+                            publish(s, busy: true)
+                            var moved = false
+                            let from = s.ssid
+                            let ran = withOpLock {
+                                guard let dev = g.wifiDevice() else { return }
+                                g.log("upgrade \(from ?? "?")(rank \(s.rank.map { "\($0 + 1)" } ?? "-")) -> \(target)(rank \((ranking.firstIndex(of: target) ?? 0) + 1))")
+                                moved = g.join(target, dev: dev, reason: "upgrade")
+                                if !moved {
+                                    // The target has no internet: go straight back.
+                                    let back = from.map { g.join($0, dev: dev, reason: "upgrade-rollback") } ?? false
+                                    if !back { _ = g.switchTo(.auto, ssid: nil, reason: "upgrade-rollback") }
+                                }
+                            }
+                            if ran {
+                                lastSwitch = Date(); lastLine = ""; wait = 1
+                                candidate = nil; candidateHits = 0
+                                if moved {
+                                    upgradeFails[target] = nil
+                                } else {
+                                    let n = (upgradeFails[target] ?? 0) + 1
+                                    upgradeFails[target] = n
+                                    let w = upgradeBackoff[min(n - 1, upgradeBackoff.count - 1)]
+                                    blockedUntil[target] = Date().addingTimeInterval(TimeInterval(w))
+                                    g.log("upgrade to \(target) failed; not again for \(w)s")
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    let wait = backoff[min(attempts - 1, backoff.count - 1)]
-                    log("retry in \(wait)s")
-                    nextAttempt = Date().addingTimeInterval(TimeInterval(wait))
+                    candidate = nil; candidateHits = 0
                 }
             }
-            var slept = 0
-            while slept < poll && !stopRequested && !FileManager.default.fileExists(atPath: stopPath) {
-                sleep(1); slept += 1
-            }
+            if !stopFlag { sleepInterruptible(wait) }
         }
-        log("watch stop")
-        unlink(pidPath)
-        return 0
+        g.log("keeper stop")
     }
 }

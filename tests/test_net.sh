@@ -1,14 +1,13 @@
 #!/bin/bash
-# Exercises `lidguard --net` with a fake networksetup, curl, scan and router
-# state. Nothing here touches the real Wi-Fi.
-# Rule: online first. A working connection is left alone; when it drops, the
-# keeper joins a visible saved network that works, hotspot first.
+# Exercises `lidguard --net` (ranked networks, 1.9.2) with a fake networksetup,
+# curl, scan and router state. Nothing here touches the real Wi-Fi.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d /tmp/lidguard-net-test.XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
-trap 'rc=$?; echo "fail: line $LINENO (exit $rc)" >&2; echo "--- net.log" >&2; cat "$TMP/net.log" >&2 2>/dev/null; echo "--- networksetup calls" >&2; cat "$TMP/ns.log" >&2 2>/dev/null' ERR
+W=""
+trap '[ -n "$W" ] && kill "$W" 2>/dev/null; rm -rf "$TMP"' EXIT
+trap 'rc=$?; echo "fail: line $LINENO (exit $rc)" >&2; echo "--- net.log" >&2; cat "$TMP/net.log" >&2 2>/dev/null; echo "--- joins" >&2; grep -- -setairportnetwork "$TMP/ns.log" >&2 2>/dev/null' ERR
 
 if [ -z "${LIDGUARD_BIN:-}" ]; then
   bash "$ROOT/scripts/build.sh" >/dev/null 2>&1
@@ -16,155 +15,201 @@ if [ -z "${LIDGUARD_BIN:-}" ]; then
 fi
 BIN="$LIDGUARD_BIN"
 HOTSPOT="kwang’s18"
-HOT="76:d5:e8:21:d9:64"
-WIFI_R="b0:38:6c:48:33:43"
+
+# Each SSID has its own router address in the fake world.
+router_of() {
+  case "$1" in
+    "$HOTSPOT") echo 76:d5:e8:21:d9:64 ;;
+    "dsms 5g") echo b0:38:6c:48:33:43 ;;
+    Home) echo 11:11:11:11:11:11 ;;
+    Office) echo 22:22:22:22:22:22 ;;
+    *) echo 99:99:99:99:99:99 ;;
+  esac
+}
 
 # Fake networksetup.
-#   $TMP/scan   SSIDs on the air (one per line)
+#   $TMP/scan   on the air: "SSID<TAB>RSSI" per line
 #   $TMP/dead   SSIDs that associate but have no internet
-# Joining a visible SSID moves the route to it; hotspot -> $HOT, else $WIFI_R.
 cat >"$TMP/networksetup" <<EOF
 #!/bin/bash
 printf '%s\n' "\$*" >>"$TMP/ns.log"
+router_of() { case "\$1" in
+  "$HOTSPOT") echo 76:d5:e8:21:d9:64 ;; "dsms 5g") echo b0:38:6c:48:33:43 ;;
+  Home) echo 11:11:11:11:11:11 ;; Office) echo 22:22:22:22:22:22 ;; *) echo 99:99:99:99:99:99 ;; esac; }
 case "\$1" in
   -listallhardwareports) printf 'Hardware Port: Wi-Fi\nDevice: en0\n' ;;
-  -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tLeeHome\n\tKTX-WiFi-Free\n' ;;
+  -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tHome\n\tOffice\n\tKTX-WiFi-Free\n' ;;
   -getairportpower) cat "$TMP/power" ;;
   -setairportpower) echo "Wi-Fi Power (en0): On" >"$TMP/power"
-    if [ -e "$TMP/autojoin" ]; then echo "en0 $WIFI_R" >"$TMP/sig"; echo 200 >"$TMP/http"; fi ;;
+    if [ -e "$TMP/autojoin" ]; then echo "en0 \$(router_of 'dsms 5g')" >"$TMP/sig"; echo ok >"$TMP/http"; fi ;;
   -setairportnetwork)
-    if ! grep -qxF -- "\$3" "$TMP/scan"; then echo "Could not find network \$3."; exit 0; fi
-    if [ "\$3" = "$HOTSPOT" ]; then echo "en0 $HOT" >"$TMP/sig"; else echo "en0 $WIFI_R" >"$TMP/sig"; fi
-    if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo 000 >"$TMP/http"; else echo 200 >"$TMP/http"; fi ;;
+    if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3"; then echo "Could not find network \$3."; exit 0; fi
+    echo "en0 \$(router_of "\$3")" >"$TMP/sig"
+    if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo down >"$TMP/http"; else echo ok >"$TMP/http"; fi ;;
 esac
 EOF
 cat >"$TMP/curl" <<EOF
 #!/bin/bash
-code=\$(cat "$TMP/http")
-printf '%s' "\$code"
-[ "\$code" = 200 ]
+if [ "\$(cat "$TMP/http")" = ok ]; then echo '<HTML><HEAD><TITLE>Success</TITLE></HEAD></HTML>'; else exit 7; fi
 EOF
 chmod +x "$TMP/networksetup" "$TMP/curl"
 
 net() {
-  LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
+  ${NETEXEC:-} env LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
   LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" \
-  LIDGUARD_NET_POLL=1 LIDGUARD_NET_RECHECK=1 LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 \
+  LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
+  LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
+  LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
 }
+on() { echo "en0 $(router_of "$1")" >"$TMP/sig"; echo ok >"$TMP/http"; }
+air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$TMP/scan"; shift 2; done; }
+offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
-  rm -f "$TMP"/net.* "$TMP/net_known_routers" "$TMP/net_stop" "$TMP/autojoin" "$TMP/dead"
+  [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
-  printf '%s\n' "$HOTSPOT" "dsms 5g" "SomeoneElse" >"$TMP/scan"
-  echo "$HOT" >"$TMP/net_known_routers"
-  echo "en0 $HOT" >"$TMP/sig"
-  echo 200 >"$TMP/http"
+  air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
+  on "$HOTSPOT"
+  net learn >/dev/null          # the hotspot's router is known
 }
 joins() { grep -c -- '-setairportnetwork' "$TMP/ns.log" || true; }
 joined() { grep -- '-setairportnetwork' "$TMP/ns.log" | sed 's/^-setairportnetwork en0 //' || true; }
-not_unsaved() {
-  if joined | grep -qx "SomeoneElse"; then echo "fail: joined an unsaved network" >&2; exit 1; fi
-}
-offline() { echo 000 >"$TMP/http"; echo "" >"$TMP/sig"; }
+last_join() { joined | tail -1; }
+no_unsaved() { if joined | grep -qx SomeoneElse; then echo "fail: joined an unsaved network" >&2; exit 1; fi; }
 fail() { echo "fail: $*" >&2; exit 1; }
-wait_log() { for _ in $(seq 1 30); do grep -qs "$1" "$TMP/net.log" && return 0; sleep 0.5; done; return 1; }
+wait_for() { for _ in $(seq 1 40); do eval "$1" && return 0; sleep 0.25; done; return 1; }
+keeper() { NETEXEC=exec net watch >/dev/null & W=$!; }
+stop_keeper() { kill "$W"; wait "$W" 2>/dev/null || true; W=""; }
 
-# 1) online on the hotspot: status hotspot, auto changes nothing
+# 1) on the hotspot, default ranking = hotspot only: nothing to do
 reset
-net status | grep -q "online=yes network=hotspot"
+net status | grep -q "online=yes network=hotspot ssid=$HOTSPOT rank=1"
 net auto | grep -q '^already'
-[ "$(joins)" = 0 ] || fail "auto rejoined a working hotspot"
+net rank | grep -qx "1. $HOTSPOT"
+[ "$(joins)" = 0 ]
 
-# 2) online on saved Wi-Fi with the hotspot visible: auto keeps the Wi-Fi
-echo "en0 $WIFI_R" >"$TMP/sig"
-net status | grep -q "online=yes network=wifi"
-net auto | grep -q '^already .*network=wifi'
-[ "$(joins)" = 0 ] || fail "forced a working Wi-Fi over to the hotspot"
+# 2) ranking: saved networks only
+net rank set Home Office "$HOTSPOT" | tr '\n' '|' | grep -q "1. Home|2. Office|3. $HOTSPOT|"
+{ net rank set SomeoneElse || true; } | grep -q '^rank-failed'
+net rank | head -1 | grep -qx "1. Home"
 
-# 3) manual hotspot / wifi switches
+# 3) keeper on the hotspot (rank 3); Office (rank 2) on the air: moves up and lets the hotspot go
+air "$HOTSPOT" -50 Office -60
+keeper
+wait_for '[ "$(last_join)" = Office ]' || fail "did not move up to Office"
+grep -q "upgrade $HOTSPOT(rank 3) -> Office(rank 2)" "$TMP/net.log"
+# ...Home (rank 1) appears: moves up again
+air "$HOTSPOT" -50 Office -60 Home -55
+wait_for '[ "$(last_join)" = Home ]' || fail "did not move up to Home"
+# ...on the top: no further scans or joins
+n=$(joins); sleep 2
+[ "$(joins)" = "$n" ] || fail "switched away from rank 1"
+stop_keeper
+
+# 4) a better network seen only once (flicker) or weak: stay
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -85
+keeper; sleep 3
+[ "$(joins)" = 0 ] || fail "moved to a weak network"
+stop_keeper
+
+# 5) higher-ranked target has no internet: back to where we were, then wait
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -60; echo Office >"$TMP/dead"
+UPBACK=60 keeper
+wait_for 'grep -qs "upgrade to Office failed; not again for 60s" "$TMP/net.log"' || fail "no rollback"
+[ "$(joined | tr '\n' '|')" = "Office|$HOTSPOT|" ] || fail "rollback order: $(joined | tr '\n' '|')"
+net status | grep -q "network=hotspot"
+n=$(joins); sleep 3
+[ "$(joins)" = "$n" ] || fail "retried a failed upgrade too soon"
+stop_keeper
+
+# 6) minimum stay after a switch: no move until the dwell time has passed
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -60
+DWELL=30 keeper; sleep 3
+[ "$(joins)" = 0 ] || fail "moved inside the dwell time"
+stop_keeper
+
+# 7) offline: ranked networks on the air in rank order
+reset
+net rank set Home Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -70; offline
+net auto | grep -q '^connected .*ssid=Office rank=2'
+[ "$(joined)" = Office ]
+
+# 8) offline, no ranked network on the air: an unranked saved Wi-Fi keeps us online,
+#    then the hotspot (ranked) shows up and we move to it
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "dsms 5g" -60 SomeoneElse -40; offline
+keeper
+wait_for '[ "$(last_join)" = "dsms 5g" ]' || fail "did not fall back to saved Wi-Fi"
+net status | grep -q "ssid=dsms 5g rank=-"
+air "dsms 5g" -60 "$HOTSPOT" -55
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not return to the hotspot"
+no_unsaved
+stop_keeper
+
+# 9) manual hotspot is held (pin) even though Office ranks higher; auto releases it
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -60; on Office
 net hotspot | grep -q '^connected .*network=hotspot'
-[ "$(joined | tail -1)" = "$HOTSPOT" ]
-net hotspot | grep -q '^already'
-net wifi | grep -q '^connected .*network=wifi'
-[ "$(joined | tail -1)" = "dsms 5g" ]
-net wifi | grep -q '^already'
-{ net wifi "LeeHome" || true; } | grep -q '^failed'       # saved but not on the air
-{ net wifi "SomeoneElse" || true; } | grep -q '^failed'   # not saved: never joined
-not_unsaved
+net status | grep -q "pin=$HOTSPOT"
+keeper; sleep 3
+[ "$(last_join)" = "$HOTSPOT" ] || fail "keeper undid a manual hotspot switch"
+net auto | grep -q '^already'
+wait_for '[ "$(last_join)" = Office ]' || fail "auto did not release the pin"
+stop_keeper
 
-# 4) offline, hotspot gone: auto falls to the visible saved Wi-Fi
+# 10) manual wifi: best ranked non-hotspot on the air; unsaved names refused
 reset
-offline; printf '%s\n' "dsms 5g" "SomeoneElse" >"$TMP/scan"
-net auto | grep -q '^connected .*network=wifi'
-[ "$(joined)" = "dsms 5g" ]
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -60 "dsms 5g" -50
+net wifi | grep -q '^connected .*ssid=Office'
+net wifi "dsms 5g" | grep -q '^connected .*ssid=dsms 5g'
+{ net wifi SomeoneElse || true; } | grep -q '^failed'
+no_unsaved
 
-# 5) offline, both visible: hotspot first
-reset
-offline
-net auto | grep -q '^connected .*network=hotspot'
-[ "$(joined)" = "$HOTSPOT" ]
-
-# 6) offline, hotspot visible but dead: tries it, then the Wi-Fi
-reset
-offline; echo "$HOTSPOT" >"$TMP/dead"
-net auto | grep -q '^connected .*network=wifi'
-[ "$(joined | tr '\n' '|')" = "$HOTSPOT|dsms 5g|" ]
-
-# 7) Wi-Fi power off, macOS auto-joins something that works: accepted as is
+# 11) Wi-Fi power off: macOS auto-join that gets online is accepted
 reset
 echo "Wi-Fi Power (en0): Off" >"$TMP/power"; offline; touch "$TMP/autojoin"
-net auto | grep -q '^connected .*network=wifi'
-[ "$(joins)" = 0 ] || fail "joined although auto-join already got online"
+net auto | grep -q '^connected'
+[ "$(joins)" = 0 ]
 grep -q "auto-join online after power on" "$TMP/net.log"
 
-# 8) watch: working Wi-Fi with the hotspot visible is never switched
-reset
-echo "en0 $WIFI_R" >"$TMP/sig"
-net watch & W=$!
-sleep 3
-[ "$(joins)" = 0 ] || fail "watch switched a working Wi-Fi"
-# ...outage with the hotspot visible: hotspot first
-offline
-wait_log "joined $HOTSPOT online"
-# ...hotspot drops off the air and goes offline: falls to dsms 5g
-printf '%s\n' "dsms 5g" >"$TMP/scan"; offline
-wait_log "joined dsms 5g online"
-# ...hotspot comes back while Wi-Fi works: stays on Wi-Fi
-printf '%s\n' "$HOTSPOT" "dsms 5g" >"$TMP/scan"
-n=$(joins); sleep 3
-[ "$(joins)" = "$n" ] || fail "watch moved a working Wi-Fi to the hotspot"
-net status | grep -q "watcher=running"
-net stop | grep -q '^stopped'
-wait "$W"
-grep -q "watch stop" "$TMP/net.log"
-not_unsaved
-
-# 9) a second watcher refuses to run alongside the first
-reset
-net watch & W=$!
-sleep 1
-net watch | grep -q already-running
-net stop >/dev/null; wait "$W"
-
-# 10) nothing works: backoff, then cool down
+# 12) nothing on the air: backoff, then cool down
 reset
 offline; : >"$TMP/scan"
-BACKOFF=1,1,1 COOLDOWN=60 net watch & W=$!
-wait_log "giving up"
-grep -q "no visible saved network" "$TMP/net.log"
-grep -q "retry in 1s" "$TMP/net.log"
-grep -q "giving up for 60s after 3 attempts" "$TMP/net.log"
-sleep 3
+BACKOFF=1,1,1 COOLDOWN=60 keeper
+wait_for 'grep -qs "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log"' || fail "no cooldown"
+sleep 2
 [ "$(grep -c 'no visible saved network' "$TMP/net.log")" = 3 ] || fail "tried during cooldown"
-net stop >/dev/null; wait "$W"
+stop_keeper
 
-# 11) another working route (not Wi-Fi) is left alone
+# 13) one keeper per Mac
 reset
-echo "en5 11:22:33:44:55:66" >"$TMP/sig"
-{ net learn || true; } | grep -q learn-failed || fail "learned a non-Wi-Fi route"
+keeper; sleep 0.5
+net watch | grep -q already-running
+net status | grep -q "keeper=running"
+stop_keeper
+
+# 14) another working route (not Wi-Fi) is left alone
+reset
+echo "en5 33:33:33:33:33:33" >"$TMP/sig"
 net auto | grep -q '^already .*network=not-on-wifi'
 [ "$(joins)" = 0 ]
+
+# 15) 1.9.0/1.9.1 hotspot router file is still understood
+reset
+rm -f "$TMP/net_routers"; echo 76:d5:e8:21:d9:64 >"$TMP/net_known_routers"
+net status | grep -q "ssid=$HOTSPOT"
 
 echo "net tests passed"

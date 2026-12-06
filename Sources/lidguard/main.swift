@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CoreLocation
 
 /// Root-owned watchdog state (/var/run/lidguard). The GUI only reads it.
 private let stateDir = Watchdog.stateDir
@@ -162,6 +163,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var keepDisplayOnCheck: NSButton?  // lid-open mode
     private var keepDisplayOnClosedCheck: NSButton?  // lid-closed mode
     private var mirrorButton: NSButton?
+    /// Network keeper (1.9.2): runs while the app is open.
+    let netKeeper = NetKeeper()
+    var netStatusLabel: NSTextField?
+    var netAutoCheck: NSButton?
+    var netSwitchPopup: NSPopUpButton?
+    var rankingController: NetRankingWindowController?
+    var locationManager: CLLocationManager?
+    var netDown = false
     var batteryItem: NSTextField?
     var batteryDot: NSTextField?
     var thermalItem: NSTextField?
@@ -219,6 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.start()
         updateMonitorLine()
         restoreIfNeeded()
+        startNetKeeperIfEnabled()
         checkForUpdatesIfDue()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
@@ -325,6 +335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         statusItem?.button?.highlight(true)
+        // Someone is at the Mac: the one moment a permission prompt is fine.
+        requestLocationIfNeeded()
+        netKeeper.poke()
     }
 
     func hidePanel() {
@@ -342,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func currentIconState() -> StatusIconState {
+        if netDown { return .netDown }
         if pausedForBattery { return .waiting }
         if closedRunning { return .closedLid }
         if openRunning { return .openOnly }
@@ -371,6 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        netKeeper.stop()
         syncDisplayAssertion(endingSession: true)
         openAssertion.release()
         endActivity()
@@ -629,19 +644,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         heading.alignment = .firstBaseline
 
         // Status line sits at the very bottom, under the status message.
-        let root = NSStackView(views: [heading, topBar, closedCard, rule, openCard, errorLabel, status])
+        let netRule = NSBox()
+        netRule.boxType = .separator
+        netRule.translatesAutoresizingMaskIntoConstraints = false
+        let netCard = buildNetworkCard()
+        let root = NSStackView(views: [heading, topBar, closedCard, rule, openCard, netRule, netCard, errorLabel, status])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 16
         root.setCustomSpacing(10, after: heading)
         root.setCustomSpacing(6, after: topBar)
-        root.setCustomSpacing(20, after: openCard)
+        root.setCustomSpacing(20, after: netCard)
         root.setCustomSpacing(8, after: errorLabel)
         root.edgeInsets = NSEdgeInsets(top: 14, left: 22, bottom: 14, right: 22)
         root.translatesAutoresizingMaskIntoConstraints = false
         closedCard.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -44).isActive = true
         openCard.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         rule.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
+        netRule.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
+        netCard.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         errorLabel.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         topBar.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
         heading.widthAnchor.constraint(equalTo: closedCard.widthAnchor).isActive = true
