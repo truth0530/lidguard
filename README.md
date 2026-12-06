@@ -1,4 +1,4 @@
-# 잠자기 방지 (lidguard) 1.8.0
+# 잠자기 방지 (lidguard) 1.9.0
 
 뚜껑 닫힘/열림 유지 시간을 따로 두고, 시간이 끝나면 실제로 잠자기로 돌아갑니다. 메뉴바 앱입니다.
 
@@ -139,4 +139,19 @@ bash tests/test_watchdog.sh   # 가짜 pmset·뚜껑·과열·전원으로 감�
 bash tests/test_native.sh     # 실제 Mac에서 IOKit·kill·IOPM 요청·호출 비용 확인
 bash tests/test_script.sh     # 관리자 시작 스크립트 문법·인용(관리자 권한 없이)
 bash scripts/release.sh [노트파일]   # Info.plist 버전으로 v태그 릴리스, zip + sha256 업로드
+```
+
+## 1.9.0 핫스팟 유지 (`--net`)
+
+화면과 기존 잠자기 방지 동작은 그대로입니다. 같은 실행 파일에 사용자 권한으로 따로 도는 핫스팟 유지 모드를 넣었습니다. 관리자 암호나 권한 창이 필요 없어 뚜껑이 닫혀 있어도 돕니다.
+
+- **잇는 네트워크는 `kwang’s18`(아포스트로피 U+2019) 하나뿐입니다.** 다른 저장된 네트워크는 잇지도, 순서·자동 연결 설정을 바꾸지도 않습니다.
+- **현재 네트워크 판별:** 위치 권한이 없는 프로세스에는 macOS가 현재 SSID를 가리므로, SystemConfiguration의 `NetworkSignature`에 있는 공유기 하드웨어 주소로 판단합니다. `kwang’s18`에 붙은 뒤나 `learn`으로 그 주소를 기록합니다(`~/Library/Application Support/lidguard/net_known_routers`).
+- **감시(`watch`):** 15초마다 `https://captive.apple.com`을 HEAD로 확인합니다. 두 번 연속 실패하거나, Wi-Fi가 기록에 없는 공유기에 붙어 있으면 `networksetup -setairportnetwork <Wi-Fi> kwang’s18`로 잇습니다. Wi-Fi가 꺼져 있으면 먼저 켜고, macOS가 스스로 다시 붙을 시간(20초)을 줍니다. 재시도 간격은 10·20·40·80·160초이고, 다섯 번 실패하면 5분 쉬었다가 다시 시작합니다. 다른 네트워크에서 인터넷이 될 때의 재연결은 10분에 한 번까지만 합니다. 유선·USB처럼 Wi-Fi가 아닌 길로 인터넷이 되면 건드리지 않습니다.
+- **기록:** `~/Library/Application Support/lidguard/net.log`. 한 번에 하나만 돕니다(`net.lock`).
+- **명령(다른 에이전트용):** `lidguard --net status|connect|start|stop|learn`. `status`와 `connect`는 한 줄을 출력하고, 정상이면 0, 아니면 1로 끝납니다. `connect`는 이미 정상이면 아무것도 하지 않습니다.
+- **한계:** 아이폰이 핫스팟을 내보내지 않으면(전파에 `kwang’s18`이 없으면) 맥 쪽에서 깨울 수 없습니다(`Could not find network`). 그동안 macOS는 저장된 다른 네트워크에 스스로 붙을 수 있고, 핫스팟이 다시 보이면 감시 모드가 핫스팟으로 되돌립니다.
+
+```bash
+bash tests/test_net.sh   # 가짜 networksetup·curl·공유기 주소로 감시 시나리오
 ```

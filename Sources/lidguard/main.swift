@@ -1382,6 +1382,9 @@ enum LidguardApp {
         if args.first == "--watchdog" {
             exit(Watchdog.main(args))
         }
+        if args.first == "--net" {
+            exit(NetGuard.main(args))
+        }
         let app = NSApplication.shared
         app.delegate = delegate
         let menu = NSMenu()

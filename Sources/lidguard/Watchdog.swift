@@ -115,6 +115,10 @@ enum Watchdog {
     /// Replaces daemonize.py: new session via POSIX_SPAWN_SETSID so the
     /// osascript admin shell cannot take the watchdog down with it.
     static func spawnDetached(_ args: [String]) -> Int32 {
+        spawnDetachedTo(args, log: logPath)
+    }
+
+    static func spawnDetachedTo(_ args: [String], log: String) -> Int32 {
         guard let exe = Bundle.main.executablePath else { return 1 }
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
@@ -122,7 +126,7 @@ enum Watchdog {
         var actions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&actions)
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 1, logPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        posix_spawn_file_actions_addopen(&actions, 1, log, O_WRONLY | O_CREAT | O_APPEND, 0o644)
         posix_spawn_file_actions_adddup2(&actions, 1, 2)
         defer {
             posix_spawnattr_destroy(&attr)
