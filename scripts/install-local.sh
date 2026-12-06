@@ -7,9 +7,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 APP="dist/잠자기방지.app"
+# One installed copy only (2026-12-06): /Applications.
 TARGETS=(
-  "$HOME/Applications/잠자기방지.app"
-  "$HOME/Desktop/_바탕_정리_2026-08-11/04_도구앱/잠자기방지.app"
+  "/Applications/잠자기방지.app"
 )
 step() { echo "== $*"; }
 die() { echo "중단: $*" >&2; exit 1; }
