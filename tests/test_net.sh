@@ -43,7 +43,7 @@ case "\$1" in
   -setairportpower) echo "Wi-Fi Power (en0): On" >"$TMP/power"
     if [ -e "$TMP/autojoin" ]; then echo "en0 \$(router_of 'dsms 5g')" >"$TMP/sig"; echo ok >"$TMP/http"; fi ;;
   -setairportnetwork)
-    if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3"; then echo "Could not find network \$3."; exit 0; fi
+    if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3" && ! grep -qxF -- "\$3" "$TMP/instant" 2>/dev/null; then echo "Could not find network \$3."; exit 0; fi
     echo "en0 \$(router_of "\$3")" >"$TMP/sig"
     if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo down >"$TMP/http"; else echo ok >"$TMP/http"; fi ;;
 esac
@@ -56,7 +56,8 @@ chmod +x "$TMP/networksetup" "$TMP/curl"
 
 net() {
   ${NETEXEC:-} env LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
-  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" \
+  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" LIDGUARD_FAKE_INSTANT_FILE="$TMP/instant" \
+  LIDGUARD_NET_FLAP_LIMIT="${FLAP:-5}" LIDGUARD_NET_FLAP_WINDOW=60 LIDGUARD_NET_FLAP_FREEZE=60 \
   LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
   LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
   LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
@@ -68,7 +69,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -151,7 +152,7 @@ net rank set Office "$HOTSPOT" >/dev/null
 air "dsms 5g" -60 SomeoneElse -40; offline
 keeper
 wait_for '[ "$(last_join)" = "dsms 5g" ]' || fail "did not fall back to saved Wi-Fi"
-net status | grep -q "ssid=dsms 5g rank=-"
+wait_for 'net status | grep -q "ssid=dsms 5g rank=-"' || fail "status after fallback"
 air "dsms 5g" -60 "$HOTSPOT" -55
 wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not return to the hotspot"
 no_unsaved
@@ -211,5 +212,59 @@ net auto | grep -q '^already .*network=not-on-wifi'
 reset
 rm -f "$TMP/net_routers"; echo 76:d5:e8:21:d9:64 >"$TMP/net_known_routers"
 net status | grep -q "ssid=$HOTSPOT"
+
+# 16) a higher-ranked network with only a fair signal (-72) never replaces a working one
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -72
+keeper; sleep 4
+[ "$(joins)" = 0 ] || fail "left a working hotspot for a fair-signal Office"
+stop_keeper
+
+# 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which
+#     is not in the general scan but answers by name (Instant Hotspot)
+reset
+net rank set DongShin "$HOTSPOT" >/dev/null 2>&1 || true
+printf '%s\n' "$HOTSPOT" >"$TMP/instant"
+air "dsms 5g" -82; offline
+net rank set "dsms 5g" "$HOTSPOT" >/dev/null
+net auto | grep -q '^connected .*network=hotspot'
+[ "$(joined | head -1)" = "$HOTSPOT" ] || fail "weak Wi-Fi tried before the hotspot: $(joined | tr '\n' '|')"
+grep -q "found $HOTSPOT by name" "$TMP/net.log"
+
+# 18) manual hotspot by name although no scan sees it
+reset
+air "dsms 5g" -50; on "dsms 5g"; printf '%s\n' "$HOTSPOT" >"$TMP/instant"
+net hotspot | grep -q '^connected .*network=hotspot'
+
+# 19) a switch made outside (Wi-Fi menu) is held: no move back to a higher rank
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+keeper; sleep 2
+on "$HOTSPOT"                      # the user picks the hotspot by hand
+wait_for 'grep -qs "outside switch to $HOTSPOT: holding it" "$TMP/net.log"' || fail "outside switch not held"
+n=$(joins); sleep 4
+[ "$(joins)" = "$n" ] || fail "moved away from a hand-picked network"
+stop_keeper
+
+# 20) flapping: too many network changes freeze ranking moves
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+FLAP=2 keeper; sleep 2
+on "$HOTSPOT"; sleep 2; on Office; sleep 2
+wait_for 'grep -qs "network changes in 60s: no ranking moves" "$TMP/net.log"' || fail "no flap freeze"
+stop_keeper
+
+# 21) the network that just lost the internet is tried last
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+keeper; sleep 2
+echo down >"$TMP/http"             # Office stays associated but the internet is gone
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not leave the dead network"
+[ "$(joined | head -1)" = "$HOTSPOT" ] || fail "retried the dead network first"
+stop_keeper
 
 echo "net tests passed"

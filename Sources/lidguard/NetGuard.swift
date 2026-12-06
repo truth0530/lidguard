@@ -40,8 +40,9 @@ enum NetGuard {
     /// The user's iPhone hotspot (U+2019 apostrophe, as macOS stores it).
     /// Default ranking when none is saved, and the target of `hotspot`.
     static let hotspotSSID = "kwang\u{2019}s18"
-    /// Weaker than this, a higher-ranked network is not worth moving to.
-    static let upgradeMinRSSI = -78
+    /// Weaker than this, a higher-ranked network is not worth leaving a
+    /// working connection for.
+    static var upgradeMinRSSI: Int { -intEnv("LIDGUARD_NET_UPGRADE_DBM", 67) }
 
     static let env = ProcessInfo.processInfo.environment
 
@@ -426,32 +427,84 @@ enum NetGuard {
     /// Recently failed networks go to the back of the line (in-process memory).
     static var recentFailures: [String: Date] = [:]
 
-    /// Networks to try, best first: ranked ones on the air in rank order, then
-    /// other saved ones on the air in macOS's order. Only saved networks.
+    /// Signal at or above this is "usable" when choosing where to go.
+    static var usableRSSI: Int { -intEnv("LIDGUARD_NET_USABLE_DBM", 75) }
+
+    /// Instant Hotspot: an iPhone that is not broadcasting does not show in a
+    /// general scan, but answers a scan for its own name (the Wi-Fi menu finds
+    /// it the same way). True when a directed scan finds `ssid`.
+    static func probeByName(_ ssid: String) -> Bool {
+        if let f = env["LIDGUARD_FAKE_INSTANT_FILE"] {
+            let s = (try? String(contentsOfFile: f, encoding: .utf8)) ?? ""
+            return s.split(separator: "\n").contains { String($0) == ssid }
+        }
+        if fakeWifi { return false }
+        guard let iface = CWWiFiClient.shared().interface(),
+              let nets = try? iface.scanForNetworks(withName: ssid) else { return false }
+        return !nets.isEmpty
+    }
+
+    /// Networks to try, best first. Only saved networks.
+    ///   1. ranked networks with a usable signal, or found by name (Instant
+    ///      Hotspot), in rank order;
+    ///   2. other saved networks with a usable signal, strongest first;
+    ///   3. weak ones last, strongest first.
+    /// A network that failed in the last 10 minutes goes behind the rest.
     static func candidates(_ mode: Mode, ssid: String?, dev: String) -> [String] {
         let saved = savedNetworks(dev)
         let ranked = ranking().filter { saved.contains($0) || $0 == hotspotSSID }
+        let air = visibleNetworks()
+        func rssi(_ n: String) -> Int { air?[n] ?? Int.min }
+        var probes = 0
+        func reachable(_ n: String, ranked isRanked: Bool) -> Bool {
+            guard let air else { return true }
+            if air[n] != nil { return true }
+            // Not in the general scan: ask by name, ranked ones only, at most 3.
+            guard isRanked, probes < 3 else { return false }
+            probes += 1
+            let found = probeByName(n)
+            if found { log("found \(n) by name (not in the general scan)") }
+            return found
+        }
         var list: [String]
         switch mode {
-        case .hotspot: list = [hotspotSSID]
+        case .hotspot:
+            // Asked for by name: try it even if no scan sees it.
+            list = [hotspotSSID]
+            _ = reachable(hotspotSSID, ranked: true)
         case .wifi:
-            if let want = ssid { list = saved.contains(want) ? [want] : [] }
-            else { list = (ranked + saved).filter { $0 != hotspotSSID } }
-        case .auto: list = ranked + saved
+            if let want = ssid {
+                list = saved.contains(want) && reachable(want, ranked: true) ? [want] : []
+            } else {
+                let pool = (ranked + saved).filter { $0 != hotspotSSID && saved.contains($0) }
+                list = order(pool, ranked: ranked, rssi: rssi, reachable: reachable)
+            }
+        case .auto:
+            let pool = (ranked + saved).filter { saved.contains($0) || $0 == hotspotSSID }
+            list = order(pool, ranked: ranked, rssi: rssi, reachable: reachable)
         }
-        var seen = Set<String>()
-        list = list.filter { seen.insert($0).inserted }
-        if mode != .hotspot { list = list.filter { saved.contains($0) } }
-        if let air = visibleNetworks() {
-            list = list.filter { air[$0] != nil }
-        } else {
-            list = Array(list.prefix(4))  // no scan: try only the top few
-        }
-        // Keep the order, but push networks that failed in the last 10 minutes back.
+        if air == nil && mode != .hotspot { list = Array(list.prefix(4)) }  // no scan: top few only
         let cutoff = Date().addingTimeInterval(-600)
         let fresh = list.filter { (recentFailures[$0] ?? .distantPast) < cutoff }
         let stale = list.filter { (recentFailures[$0] ?? .distantPast) >= cutoff }
         return fresh + stale
+    }
+
+    private static func order(_ pool: [String], ranked: [String], rssi: (String) -> Int,
+                              reachable: (String, Bool) -> Bool) -> [String] {
+        var seen = Set<String>()
+        let uniq = pool.filter { seen.insert($0).inserted }
+        let usable = usableRSSI
+        var first: [String] = []
+        for n in ranked where uniq.contains(n) {
+            let r = rssi(n)
+            if r >= usable || (r == Int.min && reachable(n, true)) { first.append(n) }
+        }
+        let others = uniq.filter { !ranked.contains($0) && rssi($0) >= usable }
+            .sorted { rssi($0) > rssi($1) }
+        let weak = uniq.filter { !first.contains($0) && !others.contains($0) && rssi($0) > Int.min }
+            .sorted { rssi($0) > rssi($1) }
+        return first + others + weak
     }
 
     /// Wi-Fi power on; if macOS auto-joins a working network, that is enough
@@ -474,6 +527,26 @@ enum NetGuard {
         return false
     }
 
+    /// The last network this process joined, so the keeper can tell its own
+    /// switches from the user's (or macOS's).
+    static var lastKeeperJoin: (ssid: String, at: Date)?
+
+    /// Second way in for Instant Hotspot: directed scan, then CoreWLAN
+    /// association using the saved credentials (no password passed).
+    static func associateByName(_ ssid: String) -> Bool {
+        if fakeWifi { return false }
+        guard let iface = CWWiFiClient.shared().interface(),
+              let net = (try? iface.scanForNetworks(withName: ssid))?.first else { return false }
+        do {
+            try iface.associate(to: net, password: nil)
+            log("associated \(ssid) via CoreWLAN")
+            return true
+        } catch {
+            log("associate \(ssid) via CoreWLAN failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
     /// Join one saved network, then wait for the internet.
     static func join(_ ssid: String, dev: String, reason: String) -> Bool {
         let start = Date()
@@ -481,7 +554,8 @@ enum NetGuard {
         // networksetup can exit 0 on failure; its message is the real result.
         let failed = rc != 0 || out.range(of: #"(?i)could not|failed|error|not find"#, options: .regularExpression) != nil
         log("join ssid=\(ssid) reason=\(reason) rc=\(rc)\(out.isEmpty ? "" : " out=\(out)")")
-        if failed { recentFailures[ssid] = Date(); return false }
+        if failed && !associateByName(ssid) { recentFailures[ssid] = Date(); return false }
+        lastKeeperJoin = (ssid, Date())
         let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
         var waited = 0
         while waited <= wait {
@@ -633,9 +707,13 @@ final class NetKeeper {
         let backoff = g.listEnv("LIDGUARD_NET_BACKOFF", [5, 10, 20, 40])
         let cooldown = g.intEnv("LIDGUARD_NET_COOLDOWN", 60)
         let scanEvery = max(1, g.intEnv("LIDGUARD_NET_SCAN_EVERY", 60))
-        let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 180)
-        let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [300, 600, 1200, 1800])
-        g.log("keeper start pid=\(getpid()) ranking=\(g.ranking().joined(separator: " > ")) scan=\(scanEvery)s dwell=\(minDwell)s")
+        let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 300)
+        let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [600, 1200, 2400, 3600])
+        let upgradeHits = max(1, g.intEnv("LIDGUARD_NET_UPGRADE_HITS", 3))
+        let flapLimit = max(1, g.intEnv("LIDGUARD_NET_FLAP_LIMIT", 3))
+        let flapWindow = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_WINDOW", 1200))
+        let flapFreeze = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_FREEZE", 1800))
+        g.log("keeper start pid=\(getpid()) ranking=\(g.ranking().joined(separator: " > ")) scan=\(scanEvery)s dwell=\(minDwell)s upgrade>=\(g.upgradeMinRSSI)dBm x\(upgradeHits)")
 
         var attempts = 0
         var nextAttempt = Date.distantPast
@@ -646,6 +724,9 @@ final class NetKeeper {
         var blockedUntil: [String: Date] = [:]
         var upgradeFails: [String: Int] = [:]
         var lastLine = ""
+        var lastSSID: String?
+        var switches: [Date] = []        // every change of network, ours or not
+        var frozenUntil = Date.distantPast
 
         while !stopFlag {
             var s = g.snapshot()
@@ -658,10 +739,33 @@ final class NetKeeper {
             publish(s, busy: false)
             if stopFlag { break }
 
+            // A change of network we did not make (the user's Wi-Fi menu, or
+            // macOS auto-join) that has internet is respected for a while.
+            if let cur = s.ssid, cur != lastSSID {
+                if lastSSID != nil {
+                    switches.append(Date())
+                    let ours = g.lastKeeperJoin.map { $0.ssid == cur && Date().timeIntervalSince($0.at) < 90 } ?? false
+                    if !ours && s.online && g.activePin() != cur {
+                        g.setPin(cur)
+                        g.log("outside switch to \(cur): holding it (no ranking moves for \(g.intEnv("LIDGUARD_NET_PIN", 1800))s)")
+                    }
+                    lastSwitch = Date()
+                }
+                lastSSID = cur
+            }
+            switches = switches.filter { Date().timeIntervalSince($0) < flapWindow }
+            if switches.count >= flapLimit && frozenUntil < Date() {
+                frozenUntil = Date().addingTimeInterval(flapFreeze)
+                g.log("\(switches.count) network changes in \(Int(flapWindow))s: no ranking moves for \(Int(flapFreeze))s")
+                switches.removeAll()
+            }
+
             var wait = poll
             if !s.online {
                 wait = offlinePoll
                 candidate = nil; candidateHits = 0
+                // The network that just lost the internet goes to the back of the line.
+                if let cur = s.ssid, attempts == 0 { g.recentFailures[cur] = Date() }
                 if Date() >= nextAttempt {
                     attempts += 1
                     var ok = false
@@ -688,7 +792,7 @@ final class NetKeeper {
                 if attempts > 0 { g.log("recovered after \(attempts) attempt(s)") }
                 attempts = 0; nextAttempt = .distantPast
                 let pinned = g.activePin().map { $0 == s.ssid } ?? false
-                if s.onWifi && s.rank != 0 && !pinned {
+                if s.onWifi && s.rank != 0 && !pinned && Date() >= frozenUntil {
                     // Not on the top-ranked network: look for a better one.
                     wait = min(poll, scanEvery)
                     if Date().timeIntervalSince(lastScan) >= Double(scanEvery) - 0.5 {
@@ -708,7 +812,9 @@ final class NetKeeper {
                             candidate = nil; candidateHits = 0
                         }
                         let dwellOK = Date().timeIntervalSince(lastSwitch) >= Double(minDwell)
-                        if let target = candidate, candidateHits >= 2, dwellOK {
+                        // Move up only for a strong signal seen in several scans in a
+                        // row; a weak higher-ranked network never replaces a working one.
+                        if let target = candidate, candidateHits >= upgradeHits, dwellOK {
                             publish(s, busy: true)
                             var moved = false
                             let from = s.ssid
