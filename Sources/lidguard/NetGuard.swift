@@ -56,6 +56,7 @@ enum NetGuard {
     static var opLockPath: String { dir + "/net.op.lock" }
     static var rankingPath: String { dir + "/net_ranking" }
     static var routersPath: String { dir + "/net_routers" }
+    static var mobilePath: String { dir + "/net_mobile" }
     static var legacyKnownPath: String { dir + "/net_known_routers" }
     static var pinPath: String { dir + "/net_pin" }
     static var networksetup: String { env["LIDGUARD_NETWORKSETUP"] ?? "/usr/sbin/networksetup" }
@@ -108,6 +109,15 @@ enum NetGuard {
             }
             for (i, n) in ranking().enumerated() { print("\(i + 1). \(n)") }
             return 0
+        case "mobile":
+            // Networks that travel with you (train Wi-Fi): leave fast, return slow.
+            if args.count > 1 && args[1] == "set" {
+                let list = Array(args.dropFirst(2))
+                try? (list.joined(separator: "\n") + "\n").write(toFile: mobilePath, atomically: true, encoding: .utf8)
+                log("mobile set: " + list.joined(separator: ", "))
+            }
+            for n in mobileNetworks() { print(n) }
+            return 0
         case "learn":
             // Record the current router as this SSID (default: the hotspot).
             let s = snapshot()
@@ -139,7 +149,7 @@ enum NetGuard {
             return 0
         default:
             FileHandle.standardError.write(
-                "usage: lidguard --net status|auto|hotspot|wifi [SSID]|rank [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
+                "usage: lidguard --net status|auto|hotspot|wifi [SSID]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
             return 2
         }
     }
@@ -155,6 +165,72 @@ enum NetGuard {
         var seen = Set<String>()
         let clean = list.filter { !$0.isEmpty && seen.insert($0).inserted }
         try? (clean.joined(separator: "\n") + "\n").write(toFile: rankingPath, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: networks that move (train Wi-Fi)
+
+    /// Leave at the first failed internet check, come back only after a long
+    /// steady signal and a speed check, stop trying once gone from the scans,
+    /// and wait longer after each failure.
+    static func mobileNetworks() -> [String] {
+        guard let s = try? String(contentsOfFile: mobilePath, encoding: .utf8) else { return [] }
+        return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    }
+    static func isMobile(_ ssid: String?) -> Bool { ssid.map { mobileNetworks().contains($0) } ?? false }
+    static var mobileAbsent: [String: Int] = [:]
+    static var departed: Set<String> = []
+    static var mobileFails: [String: Int] = [:]
+    static var mobileBlockedUntil: [String: Date] = [:]
+
+    /// A full scan with nothing of a moving network: after a few such scans
+    /// we have left it (got off the train). Seen strong again: allowed again.
+    static func observeScan(_ air: [String: Int]) {
+        let mobile = mobileNetworks()
+        guard !mobile.isEmpty, air.count >= intEnv("LIDGUARD_NET_GONE_MIN_SEEN", 5) else { return }
+        for m in mobile {
+            if let r = air[m] {
+                mobileAbsent[m] = 0
+                if departed.contains(m) && r >= upgradeMinRSSI {
+                    departed.remove(m)
+                    log("\(m) seen strong again (\(r)dBm): may be tried again")
+                }
+            } else {
+                let n = (mobileAbsent[m] ?? 0) + 1
+                mobileAbsent[m] = n
+                if n >= intEnv("LIDGUARD_NET_GONE_SCANS", 2) && departed.insert(m).inserted {
+                    log("\(m) not in \(n) scans: left behind, not tried until seen strong again")
+                }
+            }
+        }
+    }
+
+    static func mobileAllowed(_ ssid: String) -> Bool {
+        guard isMobile(ssid) else { return true }
+        return !departed.contains(ssid) && (mobileBlockedUntil[ssid] ?? .distantPast) <= Date()
+    }
+
+    /// Online, and not on a moving network that just failed its checks.
+    static func goodNow(_ s: Snapshot) -> Bool {
+        s.online && (s.ssid.map { mobileAllowed($0) } ?? true)
+    }
+
+    static func mobileFailed(_ ssid: String, why: String) {
+        guard isMobile(ssid) else { return }
+        let n = (mobileFails[ssid] ?? 0) + 1
+        mobileFails[ssid] = n
+        let steps = listEnv("LIDGUARD_NET_MOBILE_BACKOFF", [60, 120, 240, 480, 900])
+        let w = steps[min(n - 1, steps.count - 1)]
+        mobileBlockedUntil[ssid] = Date().addingTimeInterval(TimeInterval(w))
+        log("\(ssid) failed (\(why)), \(n) in a row: not tried for \(w)s")
+    }
+
+    /// Download speed in kbit/s (a 1 MB test file), nil when it failed.
+    static func downloadKbps() -> Double? {
+        let curl = env["LIDGUARD_CURL"] ?? "/usr/bin/curl"
+        let url = env["LIDGUARD_NET_SPEED_URL"] ?? "https://speed.cloudflare.com/__down?bytes=1000000"
+        let (rc, out) = run(curl, ["-s", "-o", "/dev/null", "-m", "8", "-w", "%{speed_download}", url], timeout: 12)
+        guard let bps = Double(out.trimmingCharacters(in: .whitespacesAndNewlines)), rc == 0 || bps > 0 else { return nil }
+        return bps * 8 / 1000
     }
 
     static func rank(of ssid: String?) -> Int? {
@@ -391,6 +467,7 @@ enum NetGuard {
                 let p = line.split(separator: "\t").map(String.init)
                 out[p[0]] = p.count > 1 ? Int(p[1]) ?? -60 : -60
             }
+            observeScan(out)
             return out
         }
         guard let iface = CWWiFiClient.shared().interface(),
@@ -401,7 +478,9 @@ enum NetGuard {
             out[s] = max(out[s] ?? Int.min, n.rssiValue)
         }
         // Names hidden (no Location access) is not "nothing on the air".
-        return out.isEmpty && !nets.isEmpty ? nil : out
+        if out.isEmpty && !nets.isEmpty { return nil }
+        observeScan(out)
+        return out
     }
 
     // MARK: actions
@@ -461,7 +540,7 @@ enum NetGuard {
             guard let air else { return true }
             if air[n] != nil { return true }
             // Not in the general scan: ask by name, ranked ones only, at most 3.
-            guard isRanked, probes < 3 else { return false }
+            guard isRanked, probes < 3, !isMobile(n) else { return false }
             probes += 1
             let found = probeByName(n)
             if found { log("found \(n) by name (not in the general scan)") }
@@ -485,6 +564,11 @@ enum NetGuard {
             list = order(pool, ranked: ranked, rssi: rssi, reachable: reachable)
         }
         if air == nil && mode != .hotspot { list = Array(list.prefix(4)) }  // no scan: top few only
+        if mode != .wifi || ssid == nil {
+            let skipped = list.filter { !mobileAllowed($0) }
+            if !skipped.isEmpty { log("skipping \(skipped.joined(separator: ", ")) (left behind or resting after failures)") }
+            list = list.filter { mobileAllowed($0) }
+        }
         let cutoff = Date().addingTimeInterval(-600)
         let fresh = list.filter { (recentFailures[$0] ?? .distantPast) < cutoff }
         let stale = list.filter { (recentFailures[$0] ?? .distantPast) >= cutoff }
@@ -625,8 +709,13 @@ enum NetGuard {
             // The command can report an error (-3900 when macOS auto-join runs at
             // the same time) while the Mac does end up on `ssid`. Look before
             // trying again: a second attempt would drop a good connection.
-            if settledOn(ssid, since: start) { return true }
-            if snapshot().ssid == ssid || !associateByName(ssid) { recentFailures[ssid] = Date(); return false }
+            if settledOn(ssid, since: start) {
+                if !isMobile(ssid) { return true }  // a moving network still gets its speed check
+            } else if isMobile(ssid) || snapshot().ssid == ssid || !associateByName(ssid) {
+                recentFailures[ssid] = Date()
+                mobileFailed(ssid, why: "join")
+                return false
+            }
         }
         lastKeeperJoin = (ssid, Date())
         let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
@@ -636,13 +725,25 @@ enum NetGuard {
             if internetOK() {
                 // networksetup just put us on `ssid`: remember its router.
                 if iface == dev, let router { remember(router: router, ssid: ssid) }
-                recentFailures[ssid] = nil
                 log(String(format: "joined %@ online after %.1fs router=%@", ssid, Date().timeIntervalSince(start), router ?? "-"))
+                if isMobile(ssid) {
+                    let min = Double(intEnv("LIDGUARD_NET_MIN_KBPS", 1000))
+                    let kbps = downloadKbps()
+                    log("speed on \(ssid): \(kbps.map { "\(Int($0)) kbit/s" } ?? "failed") (need \(Int(min)))")
+                    if (kbps ?? 0) < min {
+                        recentFailures[ssid] = Date()
+                        mobileFailed(ssid, why: "slow")
+                        return false
+                    }
+                    mobileFails[ssid] = nil
+                }
+                recentFailures[ssid] = nil
                 return true
             }
             sleep(2); waited += 2
         }
         recentFailures[ssid] = Date()
+        mobileFailed(ssid, why: "no internet")
         log("joined \(ssid) but still offline after \(wait)s")
         return false
     }
@@ -676,7 +777,7 @@ enum NetGuard {
             // Whatever the command said, if the Mac is online now, stop here:
             // the next join would only cut a working connection.
             let now = snapshot()
-            if now.online {
+            if goodNow(now) {
                 log("online on \(now.ssid ?? "?") after trying \(name): stopping")
                 return true
             }
@@ -820,6 +921,8 @@ final class NetKeeper {
         var lastScan = Date.distantPast
         var candidate: String?           // higher-ranked network seen in the last scan
         var candidateHits = 0
+        var candidateSince = Date()       // when the candidate was first seen
+        let mobileReturn = TimeInterval(g.intEnv("LIDGUARD_NET_MOBILE_RETURN", 150))
         var blockedUntil: [String: Date] = [:]
         var upgradeFails: [String: Int] = [:]
         var lastLine = ""
@@ -838,7 +941,7 @@ final class NetKeeper {
         while !stopFlag {
             var s = g.snapshot()
             let firstFailed = !s.online
-            if !s.online && recheck > 0 && !stopFlag {
+            if !s.online && recheck > 0 && !stopFlag && !g.isMobile(s.ssid) {
                 // One quick recheck so a single dropped probe does not switch.
                 sleepInterruptible(recheck)
                 s = g.snapshot()
@@ -973,11 +1076,14 @@ final class NetKeeper {
                         let limit = s.rank ?? ranking.count
                         let better = ranking.prefix(limit).first {
                             (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (saved.contains($0))
-                                && (blockedUntil[$0] ?? .distantPast) <= Date()
+                                && (blockedUntil[$0] ?? .distantPast) <= Date() && g.mobileAllowed($0)
                         }
                         if let better, better != s.ssid {
+                            if better != candidate { candidateSince = Date() }
                             candidateHits = better == candidate ? candidateHits + 1 : 1
                             candidate = better
+                        } else if g.isMobile(candidate) {
+                            candidate = nil; candidateHits = 0  // a moving network must stay strong throughout
                         } else if candidateHits > 1 {
                             candidateHits -= 1  // one missed scan does not start over
                         } else {
@@ -998,7 +1104,12 @@ final class NetKeeper {
                         if noteKey != lastScanNote || candidate != nil { g.log(note); lastScanNote = noteKey }
                         // Move up only for a strong signal seen in several scans in a
                         // row; a weak higher-ranked network never replaces a working one.
-                        if let target = candidate, candidateHits >= upgradeHits, dwellOK {
+                        let steadyFor = Date().timeIntervalSince(candidateSince)
+                        let longEnough = !g.isMobile(candidate) || steadyFor >= mobileReturn
+                        if let target = candidate, g.isMobile(target), candidateHits >= upgradeHits, !longEnough {
+                            g.log("\(target) strong for \(Int(steadyFor))s; returning after \(Int(mobileReturn))s")
+                        }
+                        if let target = candidate, candidateHits >= upgradeHits, dwellOK, longEnough {
                             publish(s, busy: true)
                             var moved = false
                             let from = s.ssid
@@ -1007,9 +1118,9 @@ final class NetKeeper {
                                 g.log("upgrade \(from ?? "?")(rank \(s.rank.map { "\($0 + 1)" } ?? "-")) -> \(target)(rank \((ranking.firstIndex(of: target) ?? 0) + 1))")
                                 moved = g.join(target, dev: dev, reason: "upgrade")
                                 let now = g.snapshot()
-                                if !moved && now.online && now.ssid == target {
+                                if !moved && now.online && now.ssid == target && g.mobileAllowed(target) {
                                     moved = true
-                                } else if !moved && now.online {
+                                } else if !moved && g.goodNow(now) {
                                     // Online somewhere (macOS chose): keep it; ranking
                                     // moves on from there, without cutting it now.
                                     g.log("upgrade to \(target) not confirmed, but online on \(now.ssid ?? "?"): no rollback")

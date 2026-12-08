@@ -23,6 +23,8 @@ router_of() {
     "dsms 5g") echo b0:38:6c:48:33:43 ;;
     Home) echo 11:11:11:11:11:11 ;;
     Office) echo 22:22:22:22:22:22 ;;
+    KTX-Secure) echo 33:33:33:33:33:33 ;;
+    KTX-Free) echo 44:44:44:44:44:44 ;;
     *) echo 99:99:99:99:99:99 ;;
   esac
 }
@@ -35,10 +37,11 @@ cat >"$TMP/networksetup" <<EOF
 printf '%s\n' "\$*" >>"$TMP/ns.log"
 router_of() { case "\$1" in
   "$HOTSPOT") echo 76:d5:e8:21:d9:64 ;; "dsms 5g") echo b0:38:6c:48:33:43 ;;
-  Home) echo 11:11:11:11:11:11 ;; Office) echo 22:22:22:22:22:22 ;; *) echo 99:99:99:99:99:99 ;; esac; }
+  Home) echo 11:11:11:11:11:11 ;; Office) echo 22:22:22:22:22:22 ;;
+  KTX-Secure) echo 33:33:33:33:33:33 ;; KTX-Free) echo 44:44:44:44:44:44 ;; *) echo 99:99:99:99:99:99 ;; esac; }
 case "\$1" in
   -listallhardwareports) printf 'Hardware Port: Wi-Fi\nDevice: en0\n' ;;
-  -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tHome\n\tOffice\n\tKTX-WiFi-Free\n' ;;
+  -listpreferredwirelessnetworks) printf 'Preferred networks on en0:\n\t$HOTSPOT\n\tdsms 5g\n\tHome\n\tOffice\n\tKTX-WiFi-Free\n\tKTX-Secure\n\tKTX-Free\n' ;;
   -getairportpower) cat "$TMP/power" ;;
   -setairportpower) if [ "\$3" = off ]; then echo "Wi-Fi Power (en0): Off" >"$TMP/power"; echo "" >"$TMP/sig"; echo down >"$TMP/http"; exit 0; fi
     echo "Wi-Fi Power (en0): On" >"$TMP/power"
@@ -53,6 +56,7 @@ esac
 EOF
 cat >"$TMP/curl" <<EOF
 #!/bin/bash
+case "\$*" in *speed_download*) cat "$TMP/speed" 2>/dev/null || echo 2000000; exit 0 ;; esac
 if [ -e "$TMP/flaky" ]; then
   n=\$(( \$(cat "$TMP/flaky" 2>/dev/null || echo 0) + 1 )); echo \$n >"$TMP/flaky"
   [ \$(( n % 2 )) = 1 ] && exit 7
@@ -67,7 +71,8 @@ net() {
   LIDGUARD_FAKE_CLAMSHELL="${LIDGUARD_FAKE_CLAMSHELL:-No}" LIDGUARD_FAKE_IDLE_SECONDS="${IDLE:-9999}" \
   LIDGUARD_NET_FLAP_LIMIT="${FLAP:-5}" LIDGUARD_NET_FLAP_WINDOW=60 LIDGUARD_NET_FLAP_FREEZE=60 \
   LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
-  LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_SETTLE_WAIT=2 LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
+  LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_SETTLE_WAIT=2 LIDGUARD_NET_GONE_MIN_SEEN=1 \
+  LIDGUARD_NET_MOBILE_RETURN="${MRET:-0}" LIDGUARD_NET_MOBILE_BACKOFF="${MBACK:-2,4,8}" LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
   LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
@@ -77,7 +82,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky" "$TMP/lies"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky" "$TMP/lies" "$TMP/speed"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -88,8 +93,8 @@ joins() { grep -c -- '-setairportnetwork' "$TMP/ns.log" || true; }
 joined() { grep -- '-setairportnetwork' "$TMP/ns.log" | sed 's/^-setairportnetwork en0 //' || true; }
 last_join() { joined | tail -1; }
 no_unsaved() { if joined | grep -qx SomeoneElse; then echo "fail: joined an unsaved network" >&2; exit 1; fi; }
-fail() { echo "fail: $*" >&2; exit 1; }
-wait_for() { for _ in $(seq 1 40); do eval "$1" && return 0; sleep 0.25; done; return 1; }
+fail() { echo "fail: $*" >&2; tail -25 "$TMP/net.log" >&2 2>/dev/null; exit 1; }
+wait_for() { for _ in $(seq 1 80); do eval "$1" && return 0; sleep 0.25; done; return 1; }
 keeper() { NETEXEC=exec net watch >/dev/null & W=$!; }
 stop_keeper() { kill "$W"; wait "$W" 2>/dev/null || true; W=""; }
 
@@ -355,6 +360,63 @@ keeper
 wait_for 'grep -qs "join of dsms 5g reported an error but the Mac is on it" "$TMP/net.log"' || fail "offline error join not accepted"
 sleep 3
 [ "$(joins)" = 1 ] || fail "kept joining after landing: $(joined | tr '\n' ,)"
+stop_keeper
+
+# Train Wi-Fi: KTX-Secure > hotspot > KTX-Free, both KTX networks marked as moving.
+ktx() {
+  reset
+  net rank set KTX-Secure "$HOTSPOT" KTX-Free >/dev/null
+  net mobile set KTX-Secure KTX-Free >/dev/null
+  for n in KTX-Secure KTX-Free; do on "$n"; net learn "$n" >/dev/null; done
+}
+
+# 28) leave fast: one failed internet check on the train Wi-Fi -> hotspot at once
+ktx
+air KTX-Secure -55 "$HOTSPOT" -50; on KTX-Secure
+keeper; sleep 2
+echo down >"$TMP/http"            # the train switches access points
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "did not leave KTX for the hotspot"
+grep -q "join ssid=KTX-Secure" "$TMP/net.log" && fail "retried the failing train Wi-Fi first"
+stop_keeper
+
+# 29) return slowly: strong for the whole wait, then a speed check
+ktx
+air KTX-Secure -55 "$HOTSPOT" -50; on "$HOTSPOT"
+MRET=4 keeper
+wait_for 'grep -qs "KTX-Secure strong for" "$TMP/net.log"' || fail "no return wait"
+[ "$(joins)" = 0 ] || fail "returned before the wait"
+wait_for '[ "$(last_join)" = KTX-Secure ]' || fail "did not return after the wait"
+wait_for 'grep -qs "speed on KTX-Secure: 16000 kbit/s" "$TMP/net.log"' || fail "no speed check"
+stop_keeper
+
+# 30) too slow after joining: straight back to the hotspot, then rest
+ktx
+air KTX-Secure -55 "$HOTSPOT" -50; on "$HOTSPOT"; echo 50000 >"$TMP/speed"
+keeper
+wait_for 'grep -qs "KTX-Secure failed (slow), 1 in a row: not tried for 2s" "$TMP/net.log"' || fail "slow not caught"
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "not back on the hotspot"
+stop_keeper
+
+# 31) got off the train: gone from the scans -> not tried, even when seen weak;
+#     tried again only once strong
+ktx
+air KTX-Secure -55 "$HOTSPOT" -50; on "$HOTSPOT"
+MRET=600 keeper; sleep 2
+air "$HOTSPOT" -50 Elsewhere -60
+wait_for 'grep -qs "KTX-Secure not in 2 scans: left behind" "$TMP/net.log"' || fail "leaving not noticed"
+air "$HOTSPOT" -50 KTX-Secure -80; echo KTX-Secure >"$TMP/instant"
+offline
+sleep 4
+joined | grep -qx KTX-Secure && fail "tried a train Wi-Fi left behind"
+air "$HOTSPOT" -50 KTX-Secure -50
+wait_for 'grep -qs "KTX-Secure seen strong again" "$TMP/net.log"' || fail "not allowed again when strong"
+stop_keeper
+
+# 32) failures in a row: longer and longer rests
+ktx
+air KTX-Secure -55; echo KTX-Secure >"$TMP/dead"; on KTX-Secure
+COOLDOWN=1 MBACK=1,3 keeper; sleep 1; offline
+wait_for 'grep -qs "KTX-Secure failed (no internet), 2 in a row: not tried for 3s" "$TMP/net.log"' || fail "no growing rest"
 stop_keeper
 
 echo "net tests passed"
