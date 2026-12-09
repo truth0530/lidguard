@@ -494,10 +494,14 @@ enum NetGuard {
 
     // MARK: actions
 
-    static func log(_ msg: String) {
+    private static let logStamp: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        let line = "\(f.string(from: Date())) \(msg)\n"
+        return f
+    }()
+
+    static func log(_ msg: String) {
+        let line = "\(logStamp.string(from: Date())) \(msg)\n"
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
            let size = attrs[.size] as? Int, size > 1_000_000 {
             unlink(logPath + ".1")

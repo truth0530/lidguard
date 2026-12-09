@@ -13,8 +13,13 @@ enum LidState: String {
 
 /// Test hooks are honoured only for non-root processes, so a root watchdog
 /// can never be redirected by its environment.
+// Read once: ProcessInfo.environment builds a fresh dictionary on every call, and the
+// once-a-second tick asks for several overrides.
+private let processEnvironment = ProcessInfo.processInfo.environment
+private let isRootProcess = getuid() == 0
+
 func testOverride(_ key: String) -> String? {
-    guard getuid() != 0, let value = ProcessInfo.processInfo.environment[key], !value.isEmpty else {
+    guard !isRootProcess, let value = processEnvironment[key], !value.isEmpty else {
         return nil
     }
     return value
