@@ -345,7 +345,9 @@ enum NetGuard {
     static func wifiDevice() -> String? {
         if let c = cachedDevice { return c }
         var found: String?
-        if !fakeWifi, let name = CWWiFiClient.shared().interface()?.interfaceName {
+        // The keeper thread never returns to a run loop, so CoreWLAN's autoreleased
+        // objects must be drained by hand (see the pools below).
+        if !fakeWifi, let name = autoreleasepool(invoking: { CWWiFiClient.shared().interface()?.interfaceName }) {
             found = name
         } else {
             let (_, out) = run(networksetup, ["-listallhardwareports"], timeout: 10)
@@ -363,7 +365,7 @@ enum NetGuard {
     }
 
     static func wifiPower(_ dev: String) -> Bool {
-        if !fakeWifi, let i = CWWiFiClient.shared().interface(withName: dev) { return i.powerOn() }
+        if !fakeWifi, let on = autoreleasepool(invoking: { CWWiFiClient.shared().interface(withName: dev)?.powerOn() }) { return on }
         let (_, out) = run(networksetup, ["-getairportpower", dev], timeout: 10)
         return out.hasSuffix(": On") || out.hasSuffix(" On")
     }
@@ -374,7 +376,7 @@ enum NetGuard {
             return s?.isEmpty == false ? s : nil
         }
         if fakeWifi { return nil }
-        return CWWiFiClient.shared().interface()?.ssid()  // nil without Location permission
+        return autoreleasepool { CWWiFiClient.shared().interface()?.ssid() }  // nil without Location permission
     }
 
     /// (primary interface, router hardware address) from SystemConfiguration.
@@ -448,9 +450,11 @@ enum NetGuard {
 
     /// Saved networks in macOS's preferred order.
     static func savedNetworks(_ dev: String) -> [String] {
-        if !fakeWifi, let profiles = CWWiFiClient.shared().interface(withName: dev)?
-            .configuration()?.networkProfiles.array as? [CWNetworkProfile] {
-            return profiles.compactMap { $0.ssid }
+        if !fakeWifi, let names: [String] = autoreleasepool(invoking: {
+            (CWWiFiClient.shared().interface(withName: dev)?
+                .configuration()?.networkProfiles.array as? [CWNetworkProfile])?.compactMap { $0.ssid }
+        }) {
+            return names
         }
         let (_, out) = run(networksetup, ["-listpreferredwirelessnetworks", dev], timeout: 10)
         return out.split(separator: "\n").filter { $0.hasPrefix("\t") }
@@ -470,15 +474,20 @@ enum NetGuard {
             observeScan(out)
             return out
         }
-        guard let iface = CWWiFiClient.shared().interface(),
-              let nets = try? iface.scanForNetworks(withSSID: nil) else { return nil }
-        var out: [String: Int] = [:]
-        for n in nets {
-            guard let s = n.ssid else { continue }
-            out[s] = max(out[s] ?? Int.min, n.rssiValue)
+        let scanned: (names: [String: Int], seen: Int)? = autoreleasepool {
+            guard let iface = CWWiFiClient.shared().interface(),
+                  let nets = try? iface.scanForNetworks(withSSID: nil) else { return nil }
+            var found: [String: Int] = [:]
+            for n in nets {
+                guard let s = n.ssid else { continue }
+                found[s] = max(found[s] ?? Int.min, n.rssiValue)
+            }
+            return (found, nets.count)
         }
+        guard let scanned else { return nil }
+        let out = scanned.names
         // Names hidden (no Location access) is not "nothing on the air".
-        if out.isEmpty && !nets.isEmpty { return nil }
+        if out.isEmpty && scanned.seen > 0 { return nil }
         observeScan(out)
         return out
     }
@@ -519,9 +528,11 @@ enum NetGuard {
             return s.split(separator: "\n").contains { String($0) == ssid }
         }
         if fakeWifi { return false }
-        guard let iface = CWWiFiClient.shared().interface(),
-              let nets = try? iface.scanForNetworks(withName: ssid) else { return false }
-        return !nets.isEmpty
+        return autoreleasepool {
+            guard let iface = CWWiFiClient.shared().interface(),
+                  let nets = try? iface.scanForNetworks(withName: ssid) else { return false }
+            return !nets.isEmpty
+        }
     }
 
     /// Networks to try, best first. Only saved networks.
@@ -686,15 +697,17 @@ enum NetGuard {
     /// association using the saved credentials (no password passed).
     static func associateByName(_ ssid: String) -> Bool {
         if fakeWifi { return false }
-        guard let iface = CWWiFiClient.shared().interface(),
-              let net = (try? iface.scanForNetworks(withName: ssid))?.first else { return false }
-        do {
-            try iface.associate(to: net, password: nil)
-            log("associated \(ssid) via CoreWLAN")
-            return true
-        } catch {
-            log("associate \(ssid) via CoreWLAN failed: \(error.localizedDescription)")
-            return false
+        return autoreleasepool {
+            guard let iface = CWWiFiClient.shared().interface(),
+                  let net = (try? iface.scanForNetworks(withName: ssid))?.first else { return false }
+            do {
+                try iface.associate(to: net, password: nil)
+                log("associated \(ssid) via CoreWLAN")
+                return true
+            } catch {
+                log("associate \(ssid) via CoreWLAN failed: \(error.localizedDescription)")
+                return false
+            }
         }
     }
 
