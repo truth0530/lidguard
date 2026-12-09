@@ -44,6 +44,8 @@ enum NetGuard {
     /// Weaker than this, a higher-ranked network is not worth leaving a
     /// working connection for.
     static var upgradeMinRSSI: Int { -intEnv("LIDGUARD_NET_UPGRADE_DBM", 72) }
+    /// From this signal up, one sighting of a higher-ranked network is enough.
+    static var upgradeStrongRSSI: Int { -intEnv("LIDGUARD_NET_STRONG_DBM", 65) }
 
     static let env = ProcessInfo.processInfo.environment
 
@@ -561,6 +563,27 @@ enum NetGuard {
         }
     }
 
+    /// Strongest signal of a network asked for by name, nil when it does not answer.
+    /// General scans often leave out a network that is right there.
+    static func signalByName(_ ssid: String) -> Int? {
+        if env["LIDGUARD_FAKE_SCAN_FILE"] != nil {
+            // Test file "SSID<TAB>RSSI": answers by name only.
+            guard let path = env["LIDGUARD_FAKE_NAMED_FILE"],
+                  let s = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+            for line in s.split(separator: "\n") {
+                let p = line.split(separator: "\t").map(String.init)
+                if p.count > 1 && p[0] == ssid { return Int(p[1]) }
+            }
+            return nil
+        }
+        if fakeWifi { return nil }
+        return autoreleasepool {
+            guard let iface = CWWiFiClient.shared().interface(),
+                  let nets = try? iface.scanForNetworks(withName: ssid) else { return nil }
+            return nets.map { $0.rssiValue }.max()
+        }
+    }
+
     /// Networks to try, best first. Only saved networks.
     ///   1. ranked networks with a usable signal, or found by name (Instant
     ///      Hotspot), in rank order;
@@ -960,6 +983,7 @@ final class NetKeeper {
         var lastScan = Date.distantPast
         var candidate: String?           // higher-ranked network seen in the last scan
         var candidateHits = 0
+        var candidateMisses = 0          // scans in a row without the candidate
         var candidateSince = Date()       // when the candidate was first seen
         let mobileReturn = TimeInterval(g.intEnv("LIDGUARD_NET_MOBILE_RETURN", 150))
         var blockedUntil: [String: Date] = [:]
@@ -1108,11 +1132,18 @@ final class NetKeeper {
                         // Lid closed: scans see little unless someone seems to be at the Mac.
                         let pulse = NetGuard.ActivityPulse()
                         if readLidState() == .closed { pulse.begin() }
-                        let air = g.visibleNetworks() ?? [:]
-                        pulse.end()
+                        var air = g.visibleNetworks() ?? [:]
                         let saved = g.wifiDevice().map { g.savedNetworks($0) } ?? []
                         let ranking = g.ranking()
                         let limit = s.rank ?? ranking.count
+                        // On phone data, ask for the better networks by name too.
+                        if s.isHotspot {
+                            for n in ranking.prefix(limit)
+                            where air[n] == nil && saved.contains(n) && !g.isMobile(n) {
+                                if let r = g.signalByName(n) { air[n] = r }
+                            }
+                        }
+                        pulse.end()
                         let better = ranking.prefix(limit).first {
                             (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (saved.contains($0))
                                 && (blockedUntil[$0] ?? .distantPast) <= Date() && g.mobileAllowed($0)
@@ -1121,13 +1152,21 @@ final class NetKeeper {
                             if better != candidate { candidateSince = Date() }
                             candidateHits = better == candidate ? candidateHits + 1 : 1
                             candidate = better
+                            candidateMisses = 0
                         } else if g.isMobile(candidate) {
                             candidate = nil; candidateHits = 0  // a moving network must stay strong throughout
-                        } else if candidateHits > 1 {
-                            candidateHits -= 1  // one missed scan does not start over
+                        } else if candidate != nil && candidateMisses < 2 {
+                            // Scans often miss a network that is right there, every other
+                            // time: keep the count over up to two misses.
+                            candidateMisses += 1
                         } else {
                             candidate = nil; candidateHits = 0
                         }
+                        // Fixed networks: strong needs one sighting, fair needs two.
+                        // A moving one keeps the full count.
+                        let needed = candidate == nil || g.isMobile(candidate) ? upgradeHits
+                            : (candidate.flatMap { air[$0] } ?? Int.min) >= g.upgradeStrongRSSI ? 1
+                            : min(2, upgradeHits)
                         let dwellLeft = max(0, Double(minDwell) - Date().timeIntervalSince(lastSwitch))
                         let dwellOK = dwellLeft == 0
                         // Why we move or not, whenever it changes.
@@ -1138,17 +1177,18 @@ final class NetKeeper {
                             if (blockedUntil[n] ?? .distantPast) > Date() { t += ",blocked" }
                             return t + ")"
                         }
-                        let note = "upgrade-scan lid=\(readLidState().rawValue) seen=\(air.count) higher=[\(seen.joined(separator: " "))] need>=\(g.upgradeMinRSSI)dBm hits=\(candidate.map { "\($0):\(candidateHits)" } ?? "-")/\(upgradeHits) dwell-left=\(Int(dwellLeft))s"
+                        let note = "upgrade-scan lid=\(readLidState().rawValue) seen=\(air.count) higher=[\(seen.joined(separator: " "))] need>=\(g.upgradeMinRSSI)dBm hits=\(candidate.map { "\($0):\(candidateHits)" } ?? "-")/\(needed) dwell-left=\(Int(dwellLeft))s"
                         let noteKey = note.replacingOccurrences(of: #"\(-\d+"#, with: "(", options: .regularExpression)
                         if noteKey != lastScanNote || candidate != nil { g.log(note); lastScanNote = noteKey }
                         // Move up only for a strong signal seen in several scans in a
                         // row; a weak higher-ranked network never replaces a working one.
                         let steadyFor = Date().timeIntervalSince(candidateSince)
                         let longEnough = !g.isMobile(candidate) || steadyFor >= mobileReturn
-                        if let target = candidate, g.isMobile(target), candidateHits >= upgradeHits, !longEnough {
+                        if let target = candidate, g.isMobile(target), candidateHits >= needed, !longEnough {
                             g.log("\(target) strong for \(Int(steadyFor))s; returning after \(Int(mobileReturn))s")
                         }
-                        if let target = candidate, candidateHits >= upgradeHits, dwellOK, longEnough {
+                        // Join only on a scan that just saw it.
+                        if let target = candidate, candidateMisses == 0, candidateHits >= needed, dwellOK, longEnough {
                             publish(s, busy: true)
                             var moved = false
                             let from = s.ssid

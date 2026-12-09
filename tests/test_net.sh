@@ -67,7 +67,7 @@ chmod +x "$TMP/networksetup" "$TMP/curl"
 
 net() {
   ${NETEXEC:-} env LIDGUARD_NET_DIR="$TMP" LIDGUARD_NETWORKSETUP="$TMP/networksetup" LIDGUARD_CURL="$TMP/curl" \
-  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" LIDGUARD_FAKE_INSTANT_FILE="$TMP/instant" \
+  LIDGUARD_FAKE_NET_SIG_FILE="$TMP/sig" LIDGUARD_FAKE_SCAN_FILE="$TMP/scan" LIDGUARD_FAKE_INSTANT_FILE="$TMP/instant" LIDGUARD_FAKE_NAMED_FILE="$TMP/named" \
   LIDGUARD_FAKE_CLAMSHELL="${LIDGUARD_FAKE_CLAMSHELL:-No}" LIDGUARD_FAKE_IDLE_SECONDS="${IDLE:-9999}" \
   LIDGUARD_NET_FLAP_LIMIT="${FLAP:-5}" LIDGUARD_NET_FLAP_WINDOW=60 LIDGUARD_NET_FLAP_FREEZE=60 \
   LIDGUARD_NET_POLL=1 LIDGUARD_NET_OFFLINE_POLL=1 LIDGUARD_NET_RECHECK=1 \
@@ -82,7 +82,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/flaky" "$TMP/lies" "$TMP/speed"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/named" "$TMP/flaky" "$TMP/lies" "$TMP/speed"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -242,6 +242,34 @@ air "$HOTSPOT" -50 Office -76
 keeper; sleep 4
 [ "$(joins)" = 0 ] || fail "left a working hotspot for a fair-signal Office"
 grep -q "upgrade-scan .*higher=\[Office(-76)\] need>=-72dBm hits=-/3" "$TMP/net.log" || fail "weak signal not recorded"
+stop_keeper
+
+# 16b) a fair signal (-68) that every other scan misses still gets there
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50
+keeper
+( for _ in $(seq 1 20); do air "$HOTSPOT" -50 Office -68; sleep 1.2; air "$HOTSPOT" -50; sleep 1.2; done ) & F=$!
+wait_for '[ "$(last_join)" = Office ]' || { kill "$F"; fail "intermittent Office never reached"; }
+kill "$F" 2>/dev/null; wait "$F" 2>/dev/null || true
+grep -q "hits=Office:1/2" "$TMP/net.log" || fail "fair signal should need two sightings"
+stop_keeper
+
+# 16c) a strong signal needs one sighting
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50
+keeper
+wait_for '[ "$(last_join)" = Office ]' || fail "strong Office not joined"
+grep -q "hits=Office:1/1" "$TMP/net.log" || fail "strong signal should need one sighting"
+stop_keeper
+
+# 16d) on the hotspot, a network the general scan leaves out is found by name
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50; printf 'Office\t-40\n' >"$TMP/named"
+keeper
+wait_for '[ "$(last_join)" = Office ]' || fail "Office not found by name"
 stop_keeper
 
 # 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which
