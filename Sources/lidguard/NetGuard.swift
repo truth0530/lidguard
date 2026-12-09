@@ -323,18 +323,40 @@ enum NetGuard {
                         rank: rank(of: ssid), online: internetOK())
     }
 
+    /// Runs a tool and returns (status, trimmed output). The output is drained on its own
+    /// thread so a chatty child can never fill the pipe and stall; the wait is a semaphore
+    /// signalled at exit, not a poll. 124 = timed out (terminated, then killed if it ignores that).
     static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 40) -> (Int32, String) {
+        final class Box { var data = Data() }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         do { try p.run() } catch { return (127, "\(error)") }
-        let deadline = Date().addingTimeInterval(timeout)
-        while p.isRunning && Date() < deadline { usleep(50_000) }
-        if p.isRunning { p.terminate(); p.waitUntilExit(); return (124, "timeout") }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let box = Box()
+        let drained = DispatchSemaphore(value: 0)
+        let reader = pipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            box.data = reader.readDataToEndOfFile()
+            drained.signal()
+        }
+        var timedOut = false
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            timedOut = true
+            p.terminate()
+            if exited.wait(timeout: .now() + 3) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 3)
+            }
+        }
+        // A grandchild can keep the pipe open after the child is gone; do not wait for it.
+        if drained.wait(timeout: .now() + 2) == .timedOut { try? reader.close() }
+        if timedOut { return (124, "timeout") }
+        let out = String(data: box.data, encoding: .utf8) ?? ""
         return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
