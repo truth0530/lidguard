@@ -599,6 +599,12 @@ enum NetGuard {
         func reachable(_ n: String, ranked isRanked: Bool) -> Bool {
             guard let air else { return true }
             if air[n] != nil { return true }
+            // The hotspot is asked for every time and does not use up the others' turns.
+            if n == hotspotSSID {
+                let found = probeByName(n)
+                if found { log("found \(n) by name (not in the general scan)") }
+                return found
+            }
             // Not in the general scan: ask by name, ranked ones only, at most 3.
             guard isRanked, probes < 3, !isMobile(n) else { return false }
             probes += 1
@@ -630,8 +636,12 @@ enum NetGuard {
             list = list.filter { mobileAllowed($0) }
         }
         let cutoff = Date().addingTimeInterval(-600)
-        let fresh = list.filter { (recentFailures[$0] ?? .distantPast) < cutoff }
-        let stale = list.filter { (recentFailures[$0] ?? .distantPast) >= cutoff }
+        // The hotspot keeps its place after a failure; it is the way out when away.
+        func failedLately(_ n: String) -> Bool {
+            n != hotspotSSID && (recentFailures[n] ?? .distantPast) >= cutoff
+        }
+        let fresh = list.filter { !failedLately($0) }
+        let stale = list.filter { failedLately($0) }
         return fresh + stale
     }
 
@@ -645,6 +655,9 @@ enum NetGuard {
             let r = rssi(n)
             if r >= usable || (r == Int.min && reachable(n, true)) { first.append(n) }
         }
+        // No better registered Wi-Fi: the hotspot goes before merely saved networks,
+        // even when no scan sees it.
+        if uniq.contains(hotspotSSID) && !first.contains(hotspotSSID) { first.append(hotspotSSID) }
         let others = uniq.filter { !ranked.contains($0) && rssi($0) >= usable }
             .sorted { rssi($0) > rssi($1) }
         let weak = uniq.filter { !first.contains($0) && !others.contains($0) && rssi($0) > Int.min }
@@ -761,7 +774,8 @@ enum NetGuard {
     }
 
     /// Join one saved network, then wait for the internet.
-    static func join(_ ssid: String, dev: String, reason: String) -> Bool {
+    /// stopIfOnline: offline recovery, where any working connection ends the search.
+    static func join(_ ssid: String, dev: String, reason: String, stopIfOnline: Bool = false) -> Bool {
         let start = Date()
         let (rc, out) = run(networksetup, ["-setairportnetwork", dev, ssid], timeout: 40)
         // networksetup can exit 0 on failure; its message is the real result.
@@ -773,6 +787,8 @@ enum NetGuard {
             // trying again: a second attempt would drop a good connection.
             if settledOn(ssid, since: start) {
                 if !isMobile(ssid) { return true }  // a moving network still gets its speed check
+            } else if stopIfOnline && goodNow(snapshot()) {
+                return false  // the caller sees the connection and stops
             } else if isMobile(ssid) || snapshot().ssid == ssid || !associateByName(ssid) {
                 recentFailures[ssid] = Date()
                 mobileFailed(ssid, why: "join")
@@ -834,14 +850,32 @@ enum NetGuard {
         if powerOnIfNeeded(dev, acceptAny: mode == .auto) { return true }
         let list = candidates(mode, ssid: ssid, dev: dev)
         if list.isEmpty { log("switch \(mode.rawValue) reason=\(reason): no visible saved network"); return false }
+        let recovering = mode == .auto
+        var hotspotTried = false  // tried while it was there to be seen
         for name in list {
-            if join(name, dev: dev, reason: reason) { return true }
+            // macOS may have connected by itself meanwhile: another join would cut it.
+            if recovering {
+                let now = snapshot()
+                if goodNow(now) {
+                    log("online on \(now.ssid ?? "?") before trying \(name): stopping")
+                    return true
+                }
+            }
+            if name == hotspotSSID && probeByName(name) { hotspotTried = true }
+            if join(name, dev: dev, reason: reason, stopIfOnline: recovering) { return true }
             // Whatever the command said, if the Mac is online now, stop here:
             // the next join would only cut a working connection.
             let now = snapshot()
             if goodNow(now) {
                 log("online on \(now.ssid ?? "?") after trying \(name): stopping")
                 return true
+            }
+            // The hotspot may show up while other networks are being tried.
+            if recovering && !hotspotTried && name != hotspotSSID && list.contains(hotspotSSID)
+                && probeByName(hotspotSSID) {
+                hotspotTried = true
+                log("\(hotspotSSID) appeared after \(name): trying it now")
+                if join(hotspotSSID, dev: dev, reason: reason, stopIfOnline: true) { return true }
             }
         }
         return false
@@ -1061,7 +1095,7 @@ final class NetKeeper {
                         g.log("offline attempt=\(attempts) " + g.offlineDiagnostics())
                         ok = g.switchTo(.auto, ssid: nil, reason: "offline attempt=\(attempts)")
                         // Still nothing after two tries: restart Wi-Fi, at most every 5 minutes.
-                        if !ok && attempts >= 2 && Date() >= nextCycle {
+                        if !ok && attempts >= 2 && Date() >= nextCycle && !g.goodNow(g.snapshot()) {
                             nextCycle = Date().addingTimeInterval(TimeInterval(cycleEvery))
                             ok = g.cycleWifi(reason: "offline attempt=\(attempts)")
                             if !ok { ok = g.switchTo(.auto, ssid: nil, reason: "after wifi restart") }

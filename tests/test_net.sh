@@ -47,6 +47,7 @@ case "\$1" in
     echo "Wi-Fi Power (en0): On" >"$TMP/power"
     if [ -e "$TMP/autojoin" ]; then echo "en0 \$(router_of 'dsms 5g')" >"$TMP/sig"; echo ok >"$TMP/http"; fi ;;
   -setairportnetwork)
+    if [ -e "$TMP/appears" ] && [ "\$3" != "$HOTSPOT" ]; then mv "$TMP/appears" "$TMP/instant"; fi
     if ! cut -f1 "$TMP/scan" | grep -qxF -- "\$3" && ! grep -qxF -- "\$3" "$TMP/instant" 2>/dev/null; then echo "Could not find network \$3."; exit 0; fi
     echo "en0 \$(router_of "\$3")" >"$TMP/sig"
     if grep -qxF -- "\$3" "$TMP/dead" 2>/dev/null; then echo down >"$TMP/http"; else echo ok >"$TMP/http"; fi
@@ -82,7 +83,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/named" "$TMP/flaky" "$TMP/lies" "$TMP/speed"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/named" "$TMP/appears" "$TMP/flaky" "$TMP/lies" "$TMP/speed"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
   air "$HOTSPOT" -50 "dsms 5g" -60 SomeoneElse -40
@@ -213,8 +214,9 @@ BACKOFF=1,1,1 COOLDOWN=60 keeper
 for _ in $(seq 1 60); do grep -qs "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log" && break; sleep 0.5; done
 grep -q "nothing worked after 3 attempts; next try in 60s" "$TMP/net.log" || fail "no cooldown"
 grep -q "wifi off/on reason=offline attempt=2" "$TMP/net.log" || fail "no Wi-Fi restart"
-n=$(grep -c 'no visible saved network' "$TMP/net.log"); sleep 2
-[ "$(grep -c 'no visible saved network' "$TMP/net.log")" = "$n" ] || fail "tried during cooldown"
+joined | grep -qxF "$HOTSPOT" || fail "unseen hotspot never tried"
+n=$(joins); sleep 2
+[ "$(joins)" = "$n" ] || fail "tried during cooldown"
 stop_keeper
 
 # 13) one keeper per Mac
@@ -271,6 +273,26 @@ air "$HOTSPOT" -50; printf 'Office\t-40\n' >"$TMP/named"
 keeper
 wait_for '[ "$(last_join)" = Office ]' || fail "Office not found by name"
 stop_keeper
+
+# 16e) away from every registered Wi-Fi, three of them unseen: the hotspot is
+#      still asked for by name and goes before a saved-only network
+reset
+net rank set Home Office "dsms 5g" "$HOTSPOT" >/dev/null
+printf '%s\n' "$HOTSPOT" >"$TMP/instant"
+air KTX-WiFi-Free -50; offline
+net auto | grep -q '^connected .*network=hotspot'
+[ "$(joined | head -1)" = "$HOTSPOT" ] || fail "hotspot not first: $(joined | tr '\n' '|')"
+grep -q "found $HOTSPOT by name" "$TMP/net.log" || fail "hotspot not asked for by name"
+
+# 16f) the hotspot appears while another network is being tried: taken at once
+reset
+net rank set "$HOTSPOT" >/dev/null
+air KTX-WiFi-Free -50; offline; echo KTX-WiFi-Free >"$TMP/dead"
+# (the fake adds it to the answers by name when the other network is joined)
+echo "$HOTSPOT" >"$TMP/appears"
+net auto | grep -q '^connected .*network=hotspot' || fail "did not take the hotspot"
+[ "$(joined | tr '\n' '|')" = "$HOTSPOT|KTX-WiFi-Free|$HOTSPOT|" ] || fail "wrong order: $(joined | tr '\n' '|')"
+grep -q "appeared after KTX-WiFi-Free" "$TMP/net.log" || fail "no appearance record"
 
 # 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which
 #     is not in the general scan but answers by name (Instant Hotspot)
