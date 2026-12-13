@@ -849,34 +849,67 @@ enum NetGuard {
     /// switches from the user's (or macOS's).
     static var lastKeeperJoin: (ssid: String, at: Date)?
 
-    /// A scan can take tens of seconds. If a link or route appeared in the
-    /// meantime, give macOS a bounded chance to finish before another join.
+    /// macOS can associate before the scan starts, during it, or just as it
+    /// finishes. A live link without an IP address is not an idle radio.
     final class Recovery {
         let dev: String
-        var active: Bool?
-        var route: (String?, String?)
+        private var active: Bool?
+        private var route: (String?, String?)
+        private var name: String?
+        private var firstCheck = true
 
         init(_ dev: String) {
             self.dev = dev
             active = linkActive(dev)
             route = primaryRoute()
+            name = currentSSID()
         }
 
-        func onlineBeforeJoin() -> Bool {
-            if goodNow(snapshot()) { return true }
+        private func connectionStarted() -> Bool {
+            let ssid = currentSSID()
             let now = primaryRoute()
             let up = linkActive(dev)
             let changed = (up == true && active != true) || (now.0 != nil && now != route)
+                || (ssid != nil && ssid != name)
             active = up
             route = now
-            guard changed else { return false }
+            name = ssid
+            return changed
+        }
+
+        func onlineBeforeJoin() -> Bool {
+            let s = snapshot()
+            if goodNow(s) { return true }
+            let first = firstCheck
+            firstCheck = false
+            let changed = connectionStarted()
+            let existing = first && !isMobile(s.ssid) && (active == true || route.0 != nil || name != nil)
+            if !changed && !existing {
+                // Public link notifications can lag the end of a scan. Give
+                // them a short window before the first offline association.
+                guard first, active != true, route.0 == nil, name == nil else { return false }
+                let quiet = intEnv("LIDGUARD_NET_JOIN_QUIET_MS", 2000)
+                guard quiet > 0 else { return false }
+                log("checking for macOS auto-join before first association (\(quiet)ms)")
+                let end = ProcessInfo.processInfo.systemUptime + Double(quiet) / 1000
+                repeat {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    if connectionStarted() { break }
+                } while ProcessInfo.processInfo.systemUptime < end
+                guard active == true || route.0 != nil || name != nil else { return false }
+            }
             let wait = intEnv("LIDGUARD_NET_AUTOJOIN_WAIT", 20)
-            log("link or route changed during recovery: waiting up to \(wait)s for macOS")
+            let cause = changed || !existing ? "link or route changed" : "link or route already present"
+            log("\(cause) during recovery: waiting up to \(wait)s for macOS")
             let deadline = ProcessInfo.processInfo.systemUptime + Double(wait)
             while ProcessInfo.processInfo.systemUptime < deadline {
                 sleep(1)
                 if goodNow(snapshot()) { return true }
             }
+            // Consume DHCP progress within this wait, so a stalled link
+            // cannot renew the same timeout for every fallback candidate.
+            _ = connectionStarted()
+            log("macOS auto-join wait expired: continuing recovery")
             return false
         }
     }
@@ -928,6 +961,11 @@ enum NetGuard {
                 // A second SSID association cannot request Continuity activation.
                 // It can disconnect an auto-join after networksetup failed.
                 log("hotspot upgrade failed: skipping duplicate association")
+                return false
+            } else if out.contains("Error: -3900") && reason != "manual-wifi" && reason != "manual-hotspot" {
+                log("join conflict -3900: skipping duplicate CoreWLAN association ssid=\(ssid)")
+                recordJoinFailure(ssid, output: out, recovering: recovery != nil)
+                mobileFailed(ssid, why: "join")
                 return false
             } else if isMobile(ssid) || snapshot().ssid == ssid || !associateByName(ssid, recovery: recovery) {
                 recordJoinFailure(ssid, output: out, recovering: recovery != nil)

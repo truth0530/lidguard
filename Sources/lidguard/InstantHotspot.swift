@@ -206,6 +206,7 @@ extension NetGuard {
         // The OS may have finished a join after the recovery probe.
         if recovery != nil && before.online && !before.isHotspot { return false }
         if before.isHotspot { return before.online ? true : nil }
+        let linkWasUp = recovery.map { linkActive($0.dev) == true } ?? false
         if !manual {
             guard ranking().contains(hotspotSSID) else { return nil }
             if before.online && (!before.onWifi || before.ssid == nil || before.ssid == activePin()) {
@@ -217,6 +218,7 @@ extension NetGuard {
             if !manual, !fakeWifi, UserDefaults.standard.object(forKey: netAutoSwitchKey) as? Bool == false { return false }
             let (iface, router) = primaryRoute()
             guard iface == (before.onWifi ? before.wifiDevice : nil), router == before.router else { return false }
+            if let recovery, !linkWasUp, linkActive(recovery.dev) == true { return false }
             if let actual = currentSSID(), actual == hotspotSSID || (before.onWifi && actual != before.ssid) { return false }
             if !manual, let name = before.ssid, activePin() == name, before.online { return false }
             return true

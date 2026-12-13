@@ -90,6 +90,7 @@ net() {
   LIDGUARD_NET_HOTSPOT_SETTLE="${HOTSETTLE:-0}" LIDGUARD_NET_HOTSPOT_GRACE="${GRACE:-0}" LIDGUARD_FAKE_LINK_FILE="$TMP/link" LIDGUARD_NET_CYCLE_EVERY="${CYCLE:-300}" \
   LIDGUARD_NET_TRANSIENT_RETRY=2 LIDGUARD_NET_INSTANT_WAIT="${INSTANT_WAIT:-2}" LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_SETTLE_WAIT=2 LIDGUARD_NET_GONE_MIN_SEEN=1 \
   LIDGUARD_NET_MOBILE_RETURN="${MRET:-0}" LIDGUARD_NET_MOBILE_BACKOFF="${MBACK:-2,4,8}" LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
+  LIDGUARD_NET_JOIN_QUIET_MS="${QUIET_MS:-0}" \
   LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
@@ -558,6 +559,51 @@ wait_for 'grep -qs "online before trying" "$TMP/net.log"' || fail "did not accep
 [ "$(joins)" = 0 ] || fail "rejoined after macOS"
 stop_keeper
 
+# 38b) The OS has already associated before Recovery is constructed, but
+# DHCP hasn't completed. A directed join here used to tear down the link.
+reset
+net rank set Home "$HOTSPOT" >/dev/null
+air Home -42; offline; touch "$TMP/link"
+LIDGUARD_FAKE_CLAMSHELL=Yes keeper
+wait_for 'grep -qs "link or route already present" "$TMP/net.log"' || fail "missed pre-existing link"
+on Home
+wait_for 'grep -qs "online before trying Home" "$TMP/net.log"' || fail "did not accept DHCP completion"
+[ "$(joins)" = 0 ] || fail "duplicate join during DHCP"
+stop_keeper
+
+# 38c) A route is already there, but the first DNS/HTTPS probes fail.
+reset
+net rank set Home "$HOTSPOT" >/dev/null
+air Home -42; on Home; net learn Home >/dev/null; echo down >"$TMP/http"
+keeper
+wait_for 'grep -qs "link or route already present" "$TMP/net.log"' || fail "missed pending internet"
+echo ok >"$TMP/http"
+wait_for 'grep -qs "online before trying" "$TMP/net.log"' || fail "did not accept internet recovery"
+[ "$(joins)" = 0 ] || fail "duplicate join with route present"
+stop_keeper
+
+# 38d) Link publication lags the scan. Do not press Settings or try an SSID.
+reset
+offline; air "$HOTSPOT" -45; net instant on >/dev/null
+QUIET_MS=1500 LIDGUARD_FAKE_AX=pressed keeper
+wait_for 'grep -qs "checking for macOS auto-join" "$TMP/net.log"' || fail "no final link check"
+touch "$TMP/link"
+wait_for 'grep -qs "link or route changed" "$TMP/net.log"' || fail "late association missed"
+on "$HOTSPOT"
+wait_for 'grep -qs "online before trying" "$TMP/net.log"' || fail "late join ignored"
+[ "$(joins)" = 0 ] || fail "SSID interrupted late join"
+if grep -q 'result=pressed' "$TMP/net.log"; then fail "Settings interrupted late join"; fi
+stop_keeper
+
+# 38e) An indefinitely stalled association must not block recovery forever.
+reset
+offline; touch "$TMP/link"; air "$HOTSPOT" -45
+keeper
+wait_for 'grep -qs "joined .* online" "$TMP/net.log"' || fail "stalled link blocked recovery"
+grep -q "auto-join wait expired" "$TMP/net.log" || fail "unbounded or missing deadline"
+[ "$(joins)" = 1 ] || fail "unexpected joins after deadline"
+stop_keeper
+
 # 39) Scans work but the phone is absent. Retry the directed scan,
 #     avoid repeated blind commands, and resume immediately when it appears.
 reset
@@ -766,6 +812,7 @@ wait_for 'grep -qs "transient -3900 on previous working" "$TMP/net.log"' || fail
 rm "$TMP/transient"
 wait_for 'grep -qs "joined Cafe 5G online" "$TMP/net.log"' || fail "previous Wi-Fi remained blocked"
 grep -q "cause=accessibility-denied" "$TMP/net.log" || fail "missing activation failure reason"
+grep -q "skipping duplicate CoreWLAN association" "$TMP/net.log" || fail "second association after -3900"
 [ "$(joined | grep -c '^Cafe 5G$')" = 2 ] || fail "wrong retry count"
 stop_keeper
 
