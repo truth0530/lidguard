@@ -1,5 +1,14 @@
 #!/bin/bash
 set -euo pipefail
+# Local opt-in only. The release script never supplies an identity.
+SIGN_IDENTITY=-
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != --sign-identity ] || [ -z "$2" ] || [ "$2" = - ]; then
+    echo "usage: bash scripts/build.sh [--sign-identity 'certificate name or SHA-1']" >&2
+    exit 2
+  fi
+  SIGN_IDENTITY="$2"
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="잠자기방지.app"
 DIST="$ROOT/dist/$APP_NAME"
@@ -26,5 +35,6 @@ fi
 
 strip -x "$MACOS/lidguard"
 xattr -cr "$DIST"
-codesign --force --sign - --timestamp=none "$DIST" >/dev/null
+codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$DIST" >/dev/null
+codesign --verify --deep --strict "$DIST"
 echo "built $DIST"

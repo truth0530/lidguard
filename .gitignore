@@ -1,4 +1,7 @@
 dist/
+.build/
+.codebase-memory/
+HANDOFF.md
 .DS_Store
 *.app/
 build/

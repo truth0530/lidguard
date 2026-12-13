@@ -171,6 +171,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var rankingController: NetRankingWindowController?
     var locationManager: CLLocationManager?
     var netDown = false
+    var netWarningLabel: NSTextField?
+    private let launchBuild = KeeperHealth.fingerprint(Bundle.main.executableURL)
+    private var installedImage = InstalledImage()
+    private var lastHealth: KeeperHealth?
+    private var nextHealthPoll: TimeInterval = 0
     var batteryItem: NSTextField?
     var batteryDot: NSTextField?
     var thermalItem: NSTextField?
@@ -228,10 +233,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         monitor.start()
         updateMonitorLine()
         restoreIfNeeded()
+        // Explicit relaunch after an update. Keep the original absolute deadline
+        // and use the ordinary admin prompt, watchdog and safety checks.
+        if let deadline = resumeDeadline(Array(CommandLine.arguments.dropFirst()), now: nowEpoch()),
+           !isSessionActive, !leftoverSleepDisabled, !watchdogAlive(), readLidState() == .open {
+            openSeg?.selectedSegment = openDurations.count - 1
+            closedSeg?.selectedSegment = closedDurations.firstIndex { $0 >= deadline - nowEpoch() } ?? closedDurations.count
+            beginSession(closedSeconds: deadline - nowEpoch(), openSeconds: -1, deadline: deadline)
+        }
         startNetKeeperIfEnabled()
+        checkKeeperHealth()
+        if InstantHotspot.enabled && !InstantHotspot.trusted &&
+            !UserDefaults.standard.bool(forKey: "instantHotspotPrompted") {
+            UserDefaults.standard.set(true, forKey: "instantHotspotPrompted")
+            InstantHotspot.requestPermission()
+        }
         checkForUpdatesIfDue()
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.tick()
+            self?.checkKeeperHealth()
             self?.updateStatusIcon()
         }
         // Lets macOS coalesce wakeups with other timers.
@@ -337,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.button?.highlight(true)
         // Someone is at the Mac: the one moment a permission prompt is fine.
         requestLocationIfNeeded()
+        rebuildSwitchMenu()
         netKeeper.poke()
     }
 
@@ -363,13 +384,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .idle
     }
 
+    func checkKeeperHealth(force: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard force || now >= nextHealthPoll else { return }
+        nextHealthPoll = now + 10
+        let health = KeeperHealth(running: launchBuild, installedBuild: installedImage.fingerprint(at: KeeperHealth.installed),
+                                  enabled: InstantHotspot.enabled, trusted: InstantHotspot.trusted)
+        guard health != lastHealth else { return }
+        let previous = lastHealth
+        lastHealth = health
+        NetGuard.log(health.diagnostic)
+        netWarningLabel?.stringValue = health.warning
+        netWarningLabel?.isHidden = health.warning.isEmpty
+        lastIconState = nil
+        updateStatusIcon()
+        sizeWindow(animate: false)
+        if previous != nil {
+            rebuildSwitchMenu()
+            if health.enabled && health.trusted { netKeeper.poke() }
+        }
+    }
+
     func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
         let state = currentIconState()
         if state == lastIconState { return }
         lastIconState = state
-        button.image = state.image()
-        button.toolTip = state.tip
+        if let warning = lastHealth?.warning, !warning.isEmpty {
+            button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: warning)
+            button.toolTip = state.tip + " · " + warning
+        } else {
+            button.image = state.image()
+            button.toolTip = state.tip
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -1010,6 +1057,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let acOnlyNow = acOnlyCheck?.state == .on
         let closedSeconds = closedIdx < closedDurations.count ? closedDurations[closedIdx] : (acOnlyNow ? -1 : closedLongSeconds)
         let openSeconds = openDurations[min(openIdx, openDurations.count - 1)]
+        beginSession(closedSeconds: closedSeconds, openSeconds: openSeconds)
+    }
+
+    private func beginSession(closedSeconds: Int, openSeconds: Int, deadline: Int? = nil) {
         if closedSeconds == 0, openSeconds == 0 {
             errorLabel?.stringValue = "닫힘·열림이 모두 끔입니다 · 하나를 고르세요"
             errorLabel?.textColor = .systemRed
@@ -1036,7 +1087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateButtons()
         updateStatusVisuals()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = self?.startClosedSession(closedSeconds: closedSeconds) ?? (false, "내부 오류")
+            let result = self?.startClosedSession(closedSeconds: closedSeconds, deadline: deadline) ?? (false, "내부 오류")
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isStarting = false
@@ -1044,7 +1095,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.closedRunning = true
                     self.leftoverSleepDisabled = false
                     self.closedUnlimited = closedSeconds < 0
-                    self.closedUntil = closedSeconds > 0 ? nowEpoch() + closedSeconds : nil
+                    self.closedUntil = deadline ?? (closedSeconds > 0 ? nowEpoch() + closedSeconds : nil)
                     self.startOpen(openSeconds)
                     self.syncDisplayAssertion()
                     self.beginActivity()
@@ -1132,14 +1183,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func startClosedSession(closedSeconds: Int) -> (Bool, String) {
+    private func startClosedSession(closedSeconds: Int, deadline: Int?) -> (Bool, String) {
         guard let exe = Bundle.main.executablePath else { return (false, "앱 실행 파일 경로를 찾지 못했습니다") }
         ensureRequestDir()
         unlink(stopPath)
         unlink("\(requestDir)/\(RequestFiles.closedUntil)")
         // closedSeconds < 0 is 무한: no deadline, only 전원 연결·과열·배터리·해제 end it.
         let unlimited = closedSeconds < 0
-        let until = unlimited ? 0 : nowEpoch() + closedSeconds
+        let until = deadline ?? (unlimited ? 0 : nowEpoch() + closedSeconds)
         // pmset first: Clamshell Sleep is synchronous, so disablesleep must be on
         // before the watchdog's first poll. Roll back if the watchdog never starts.
         // A timed close stays armed on battery so the hotspot is not dropped by

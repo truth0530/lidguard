@@ -13,8 +13,8 @@
 //      row, the current network has been held for a while, and that target
 //      has not failed recently. If the target has no internet, go straight
 //      back (the radio cannot test a network without joining it).
-//   3. Internet gone: try ranked networks on the air in rank order, then any
-//      other saved network on the air in macOS's order, to stay online.
+//   3. Internet gone: try usable ranked networks and the phone first. At
+//      most one strong saved fallback per pass, never a weak unranked one.
 //   4. A manual `hotspot` / `wifi` switch is held for 30 minutes (net_pin)
 //      before ranking takes over again; `auto` clears it.
 // Only saved networks are joined. Their order and auto-join settings in macOS
@@ -38,9 +38,21 @@ import Network
 import IOKit.pwr_mgt
 
 enum NetGuard {
-    /// The user's iPhone hotspot (U+2019 apostrophe, as macOS stores it).
-    /// Default ranking when none is saved, and the target of `hotspot`.
-    static let hotspotSSID = "kwang\u{2019}s18"
+    /// Keep the personal device name out of the app and its source.
+    static let hotspotSSID: String = {
+        if let file = try? String(contentsOfFile: dir + "/net_hotspot_ssid", encoding: .utf8) {
+            let name = file.trimmingCharacters(in: .newlines)
+            if !name.isEmpty && !name.contains(where: { $0.isNewline }) { return name }
+        }
+        // Older installs recorded hotspot-only router addresses. Recover a
+        // name only when the learned router table gives a unique match.
+        if let old = try? String(contentsOfFile: legacyKnownPath, encoding: .utf8) {
+            let learned = learnedRouterMap()
+            let names = Set(old.split(separator: "\n").compactMap { learned[$0.lowercased()] })
+            if names.count == 1, let name = names.first { return name }
+        }
+        return "iPhone"
+    }()
     /// Weaker than this, a higher-ranked network is not worth leaving a
     /// working connection for.
     static var upgradeMinRSSI: Int { -intEnv("LIDGUARD_NET_UPGRADE_DBM", 72) }
@@ -84,6 +96,23 @@ enum NetGuard {
         let args = Array(rawArgs.dropFirst())  // drop "--net"
         ensureDir()
         switch args.first ?? "status" {
+        case "instant":
+            switch args.dropFirst().first ?? "status" {
+            case "on", "off":
+                do { try InstantHotspot.configure(args[1] == "on") }
+                catch { print("instant 설정 저장 실패"); return 1 }
+            case "request":
+                guard InstantHotspot.enabled, !fakeWifi, getuid() != 0 else { return 1 }
+                InstantHotspot.requestPermission()
+            case "inspect":
+                let result = InstantHotspot.select(inspectOnly: true) { false }
+                print("instant inspect=\(result.rawValue) (no click)")
+                return result == .ready ? 0 : 1
+            case "status": break
+            default: print("instant [on|off|status|inspect|request]"); return 2
+            }
+            print("instant enabled=\(InstantHotspot.enabled) accessibility=\(InstantHotspot.trusted)")
+            return 0
         case "status":
             let s = snapshot()
             var extra = " keeper=" + (keeperRunning() ? "running" : "stopped")
@@ -151,7 +180,7 @@ enum NetGuard {
             return 0
         default:
             FileHandle.standardError.write(
-                "usage: lidguard --net status|auto|hotspot|wifi [SSID]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
+                "usage: lidguard --net status|auto|hotspot|instant [on|off|status|inspect|request]|wifi [SSID]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
             return 2
         }
     }
@@ -241,7 +270,7 @@ enum NetGuard {
     }
 
     /// router hardware address → SSID, learned at each successful join.
-    static func routerMap() -> [String: String] {
+    private static func learnedRouterMap() -> [String: String] {
         var map: [String: String] = [:]
         if let s = try? String(contentsOfFile: routersPath, encoding: .utf8) {
             for line in s.split(separator: "\n") {
@@ -249,6 +278,11 @@ enum NetGuard {
                 if p.count == 2 { map[p[0].lowercased()] = p[1] }
             }
         }
+        return map
+    }
+
+    static func routerMap() -> [String: String] {
+        var map = learnedRouterMap()
         // 1.9.0/1.9.1 recorded only the hotspot's routers.
         if let s = try? String(contentsOfFile: legacyKnownPath, encoding: .utf8) {
             for r in s.split(separator: "\n") where map[String(r).lowercased()] == nil {
@@ -406,7 +440,7 @@ enum NetGuard {
     /// (primary interface, router hardware address) from SystemConfiguration.
     static func primaryRoute() -> (String?, String?) {
         if let f = env["LIDGUARD_FAKE_NET_SIG_FILE"] {
-            // "en0 76:d5:e8:21:d9:64" or empty for no route.
+            // "en0 02:00:00:00:00:01" or empty for no route.
             let s = (try? String(contentsOfFile: f, encoding: .utf8))?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let parts = s.split(separator: " ").map(String.init)
@@ -451,25 +485,32 @@ enum NetGuard {
         return URLSession(configuration: c)
     }()
 
-    /// Real internet, not a login page: Apple's check page must say Success.
-    /// HTTPS by hostname works over NAT64/CLAT right after a reconnect; a
-    /// captive portal breaks TLS and counts as offline.
+    /// A DNS failure for captive.apple.com alone is not a loss of internet.
+    /// Only try the independent HTTPS endpoint if the primary check failed.
     static func internetOK() -> Bool {
+        let apple = URL(string: "https://captive.apple.com/hotspot-detect.html")!
+        let fallback = URL(string: "https://cp.cloudflare.com/generate_204")!
         if let curl = env["LIDGUARD_CURL"] {
-            let (rc, out) = run(curl, ["-sS", "-m", "5", "https://captive.apple.com/hotspot-detect.html"], timeout: 8)
-            return rc == 0 && out.contains("Success")
+            let (rc, out) = run(curl, ["-sS", "-m", "5", apple.absoluteString], timeout: 8)
+            if rc == 0 && out.contains("Success") { return true }
+            let (code, status) = run(curl, ["-sS", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}",
+                                            fallback.absoluteString], timeout: 5)
+            return code == 0 && status == "204"
         }
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        let url = URL(string: "https://captive.apple.com/hotspot-detect.html")!
-        let task = probeSession.dataTask(with: url) { data, resp, _ in
-            if (resp as? HTTPURLResponse)?.statusCode == 200, let data,
-               String(decoding: data, as: UTF8.self).contains("Success") { ok = true }
-            sem.signal()
+        func probe(_ url: URL, status: Int, timeout: TimeInterval) -> Bool {
+            let sem = DispatchSemaphore(value: 0)
+            var ok = false
+            let task = probeSession.dataTask(with: URLRequest(url: url, timeoutInterval: timeout)) { data, resp, error in
+                if error == nil, let http = resp as? HTTPURLResponse, http.url == url, http.statusCode == status {
+                    ok = status == 204 || String(decoding: data ?? Data(), as: UTF8.self).contains("Success")
+                }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + timeout + 1) == .timedOut { task.cancel(); return false }
+            return ok
         }
-        task.resume()
-        if sem.wait(timeout: .now() + 7) == .timedOut { task.cancel(); return false }
-        return ok
+        return probe(apple, status: 200, timeout: 5) || probe(fallback, status: 204, timeout: 3)
     }
 
     /// Saved networks in macOS's preferred order.
@@ -524,7 +565,10 @@ enum NetGuard {
         return f
     }()
 
+    private static let logLock = NSLock()
     static func log(_ msg: String) {
+        logLock.lock()
+        defer { logLock.unlock() }
         let line = "\(logStamp.string(from: Date())) \(msg)\n"
         if let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
            let size = attrs[.size] as? Int, size > 1_000_000 {
@@ -542,14 +586,30 @@ enum NetGuard {
     enum Mode: String { case auto, hotspot, wifi }
 
     /// Recently failed networks go to the back of the line (in-process memory).
-    static var recentFailures: [String: Date] = [:]
+    static var failedUntil: [String: Date] = [:]
+    // One earlier retry for a transient association error on the Wi-Fi
+    // that was actually carrying traffic just before the outage.
+    static var lastWorkingFallback: (name: String, at: Date)?
+    private static func recordJoinFailure(_ ssid: String, output: String, recovering: Bool) {
+        let now = Date()
+        var delay = 600
+        if recovering, output.contains("Error: -3900"), let previous = lastWorkingFallback,
+           previous.name == ssid, now.timeIntervalSince(previous.at) < 300,
+           !isMobile(ssid), !ranking().contains(ssid), ssid != hotspotSSID {
+            lastWorkingFallback = nil
+            delay = fakeWifi ? intEnv("LIDGUARD_NET_TRANSIENT_RETRY", 30) : 30
+            log("transient -3900 on previous working Wi-Fi: fallback eligible in \(delay)s ssid=\(ssid)")
+        } else if recovering && !ranking().contains(ssid) && ssid != hotspotSSID {
+            log("fallback join failed ssid=\(ssid) retry-after=\(delay)s")
+        }
+        failedUntil[ssid] = now.addingTimeInterval(Double(delay))
+    }
 
     /// Signal at or above this is "usable" when choosing where to go.
     static var usableRSSI: Int { -intEnv("LIDGUARD_NET_USABLE_DBM", 75) }
 
-    /// Instant Hotspot: an iPhone that is not broadcasting does not show in a
-    /// general scan, but answers a scan for its own name (the Wi-Fi menu finds
-    /// it the same way). True when a directed scan finds `ssid`.
+    /// A directed Wi-Fi scan can find a missed SSID. It cannot guarantee
+    /// that Continuity will wake a phone that is not broadcasting.
     static func probeByName(_ ssid: String) -> Bool {
         if let f = env["LIDGUARD_FAKE_INSTANT_FILE"] {
             let s = (try? String(contentsOfFile: f, encoding: .utf8)) ?? ""
@@ -584,35 +644,52 @@ enum NetGuard {
         }
     }
 
+    struct Candidates {
+        let names: [String]
+        let hotspotSeen: Bool
+        let signals: [String: Int]?
+    }
+
     /// Networks to try, best first. Only saved networks.
-    ///   1. ranked networks with a usable signal, or found by name (Instant
-    ///      Hotspot), in rank order;
-    ///   2. other saved networks with a usable signal, strongest first;
-    ///   3. weak ones last, strongest first.
-    /// A network that failed in the last 10 minutes goes behind the rest.
-    static func candidates(_ mode: Mode, ssid: String?, dev: String) -> [String] {
+    ///   1. ranked networks with a usable signal, or found by name, in rank order;
+    ///   2. in automatic mode, just one strong saved fallback per pass;
+    ///   3. weak ranked networks last. Manual Wi-Fi selection stays unrestricted.
+    static func candidates(_ mode: Mode, ssid: String?, dev: String,
+                           diagnostic: String? = nil) -> Candidates {
         let saved = savedNetworks(dev)
         let ranked = ranking().filter { saved.contains($0) || $0 == hotspotSSID }
         let air = visibleNetworks()
+        var list: [String] = []
+        var hotspotSeen = air?[hotspotSSID] != nil
+        defer {
+            if let diagnostic {
+                let hot = air?[hotspotSSID].map { "scan(\($0))" } ?? (hotspotSeen ? "by-name" : "no")
+                log("\(diagnostic) lid=\(readLidState().rawValue) scan=\(air.map { "\($0.count)" } ?? "failed") hotspot=\(hot) candidates=\(list.count)")
+            }
+        }
         func rssi(_ n: String) -> Int { air?[n] ?? Int.min }
         var probes = 0
         func reachable(_ n: String, ranked isRanked: Bool) -> Bool {
-            guard let air else { return true }
-            if air[n] != nil { return true }
+            if air?[n] != nil { return true }
             // The hotspot is asked for every time and does not use up the others' turns.
             if n == hotspotSSID {
                 let found = probeByName(n)
-                if found { log("found \(n) by name (not in the general scan)") }
+                if found {
+                    hotspotSeen = true
+                    log("found \(n) by name (not in the general scan)")
+                }
                 return found
             }
             // Not in the general scan: ask by name, ranked ones only, at most 3.
             guard isRanked, probes < 3, !isMobile(n) else { return false }
             probes += 1
-            let found = probeByName(n)
-            if found { log("found \(n) by name (not in the general scan)") }
-            return found
+            if mode == .auto {
+                // A hidden/failed general scan is not evidence of good signal.
+                guard let r = signalByName(n) else { return false }
+                return r >= usableRSSI
+            }
+            return air == nil || probeByName(n)
         }
-        var list: [String]
         switch mode {
         case .hotspot:
             // Asked for by name: try it even if no scan sees it.
@@ -626,23 +703,34 @@ enum NetGuard {
                 list = order(pool, ranked: ranked, rssi: rssi, reachable: reachable)
             }
         case .auto:
-            let pool = (ranked + saved).filter { saved.contains($0) || $0 == hotspotSSID }
+            // Do not spend minutes going through saved public Wi-Fi while
+            // the phone becomes available. Exclusions affect only fallbacks.
+            let excluded = (try? String(contentsOfFile: dir + "/net_no_fallback", encoding: .utf8)) ?? ""
+            let skip = Set(excluded.split(separator: "\n").map(String.init))
+            let now = Date()
+            let fallback = saved.filter {
+                !ranked.contains($0) && $0 != hotspotSSID && !skip.contains($0)
+                    && rssi($0) >= upgradeStrongRSSI && rssi($0) < 0
+                    && (failedUntil[$0] ?? .distantPast) <= now && mobileAllowed($0)
+            }.max { rssi($0) < rssi($1) }
+            var pool = ranked
+            if let fallback { pool.append(fallback) }
             list = order(pool, ranked: ranked, rssi: rssi, reachable: reachable)
         }
-        if air == nil && mode != .hotspot { list = Array(list.prefix(4)) }  // no scan: top few only
+        if air == nil && mode == .wifi { list = Array(list.prefix(4)) }
         if mode != .wifi || ssid == nil {
             let skipped = list.filter { !mobileAllowed($0) }
             if !skipped.isEmpty { log("skipping \(skipped.joined(separator: ", ")) (left behind or resting after failures)") }
             list = list.filter { mobileAllowed($0) }
         }
-        let cutoff = Date().addingTimeInterval(-600)
+        let now = Date()
         // The hotspot keeps its place after a failure; it is the way out when away.
         func failedLately(_ n: String) -> Bool {
-            n != hotspotSSID && (recentFailures[n] ?? .distantPast) >= cutoff
+            n != hotspotSSID && (failedUntil[n] ?? .distantPast) > now
         }
         let fresh = list.filter { !failedLately($0) }
         let stale = list.filter { failedLately($0) }
-        return fresh + stale
+        return Candidates(names: fresh + stale, hotspotSeen: hotspotSeen, signals: air)
     }
 
     private static func order(_ pool: [String], ranked: [String], rssi: (String) -> Int,
@@ -658,18 +746,15 @@ enum NetGuard {
         // No better registered Wi-Fi: the hotspot goes before merely saved networks,
         // even when no scan sees it.
         if uniq.contains(hotspotSSID) && !first.contains(hotspotSSID) { first.append(hotspotSSID) }
-        let others = uniq.filter { !ranked.contains($0) && rssi($0) >= usable }
+        let others = uniq.filter { !ranked.contains($0) && !first.contains($0) && rssi($0) >= usable }
             .sorted { rssi($0) > rssi($1) }
         let weak = uniq.filter { !first.contains($0) && !others.contains($0) && rssi($0) > Int.min }
             .sorted { rssi($0) > rssi($1) }
         return first + others + weak
     }
 
-    /// With the lid closed (clamshell, display off) macOS scans and auto-joins
-    /// far less, and Instant Hotspot is driven by user activity; opening the
-    /// lid made the hotspot appear at once. While recovering, declare local
-    /// user activity (as a key press would) so Wi-Fi and Continuity behave as
-    /// if someone were at the Mac. Released right after the attempt.
+    /// A user activity assertion may help scanning with the lid closed.
+    /// It does not request Instant Hotspot activation.
     /// When this process last declared user activity (it resets the idle clock).
     static var lastPulse: Date?
 
@@ -685,13 +770,13 @@ enum NetGuard {
     }
 
     /// A network change we did not make counts as the user's own pick only
-    /// when someone is at the Mac: lid open and real input in the last
-    /// 2 minutes (not our own activity pulse). Anything else is macOS
-    /// auto-join, which is not held.
-    static func looksLikeUserPick() -> Bool {
+    /// when the lid is open and recent input overlaps the network change.
+    static func looksLikeUserPick(sincePreviousNetwork elapsed: TimeInterval) -> Bool {
         guard readLidState() == .open else { return false }
         if let p = lastPulse, Date().timeIntervalSince(p) < 180 { return false }
-        return userIdleSeconds() < 120
+        // An input before we last saw the old network cannot explain a later
+        // automatic switch. Allow a short overlap for association and DHCP.
+        return userIdleSeconds() < min(120, elapsed + 8)
     }
 
     final class ActivityPulse {
@@ -713,22 +798,31 @@ enum NetGuard {
         }
     }
 
-    /// Last resort while offline: Wi-Fi off and on, which makes airportd run
-    /// a fresh full scan and auto-join (what opening the lid also triggers).
-    /// Only ever called when there is no internet anyway.
-    static func cycleWifi(reason: String) -> Bool {
-        guard let dev = wifiDevice() else { return false }
+    /// Association can precede DHCP and a default route. Unknown link state
+    /// is not sufficient evidence to switch the radio off.
+    static func linkActive(_ dev: String) -> Bool? {
+        if fakeWifi {
+            if let path = env["LIDGUARD_FAKE_LINK_FILE"], FileManager.default.fileExists(atPath: path) { return true }
+            return primaryRoute().0 == dev
+        }
+        guard let store = SCDynamicStoreCreate(nil, "lidguard-link" as CFString, nil, nil),
+              let link = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(dev)/Link" as CFString)
+                as? [String: Any] else { return nil }
+        return link[kSCPropNetLinkActive as String] as? Bool
+    }
+
+    /// nil means we left the radio alone. Re-read the link *after* the
+    /// potentially slow HTTP check, immediately before switching power.
+    static func cycleWifi(reason: String) -> Bool? {
+        guard let dev = wifiDevice(), !internetOK(), primaryRoute().0 == nil,
+              linkActive(dev) == false else {
+            log("wifi restart skipped: online, route present or link not confirmed down")
+            return nil
+        }
         log("wifi off/on reason=\(reason)")
         _ = run(networksetup, ["-setairportpower", dev, "off"], timeout: 15)
         sleep(2)
         return powerOnIfNeeded(dev, acceptAny: true)
-    }
-
-    /// One line for the log while offline: what the Mac can see right now.
-    static func offlineDiagnostics() -> String {
-        let air = visibleNetworks()
-        let hot = air?[hotspotSSID].map { "scan(\($0))" } ?? (probeByName(hotspotSSID) ? "by-name" : "no")
-        return "lid=\(readLidState().rawValue) scan=\(air.map { "\($0.count)" } ?? "failed") hotspot=\(hot)"
     }
 
     /// Wi-Fi power on; if macOS auto-joins a working network, that is enough
@@ -755,13 +849,45 @@ enum NetGuard {
     /// switches from the user's (or macOS's).
     static var lastKeeperJoin: (ssid: String, at: Date)?
 
-    /// Second way in for Instant Hotspot: directed scan, then CoreWLAN
-    /// association using the saved credentials (no password passed).
-    static func associateByName(_ ssid: String) -> Bool {
+    /// A scan can take tens of seconds. If a link or route appeared in the
+    /// meantime, give macOS a bounded chance to finish before another join.
+    final class Recovery {
+        let dev: String
+        var active: Bool?
+        var route: (String?, String?)
+
+        init(_ dev: String) {
+            self.dev = dev
+            active = linkActive(dev)
+            route = primaryRoute()
+        }
+
+        func onlineBeforeJoin() -> Bool {
+            if goodNow(snapshot()) { return true }
+            let now = primaryRoute()
+            let up = linkActive(dev)
+            let changed = (up == true && active != true) || (now.0 != nil && now != route)
+            active = up
+            route = now
+            guard changed else { return false }
+            let wait = intEnv("LIDGUARD_NET_AUTOJOIN_WAIT", 20)
+            log("link or route changed during recovery: waiting up to \(wait)s for macOS")
+            let deadline = ProcessInfo.processInfo.systemUptime + Double(wait)
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                sleep(1)
+                if goodNow(snapshot()) { return true }
+            }
+            return false
+        }
+    }
+
+    /// Directed scan and Wi-Fi association, not a Continuity activation request.
+    static func associateByName(_ ssid: String, recovery: Recovery?) -> Bool {
         if fakeWifi { return false }
         return autoreleasepool {
             guard let iface = CWWiFiClient.shared().interface(),
                   let net = (try? iface.scanForNetworks(withName: ssid))?.first else { return false }
+            if recovery?.onlineBeforeJoin() == true { return false }
             do {
                 try iface.associate(to: net, password: nil)
                 log("associated \(ssid) via CoreWLAN")
@@ -774,8 +900,17 @@ enum NetGuard {
     }
 
     /// Join one saved network, then wait for the internet.
-    /// stopIfOnline: offline recovery, where any working connection ends the search.
-    static func join(_ ssid: String, dev: String, reason: String, stopIfOnline: Bool = false) -> Bool {
+    /// In offline recovery any working connection ends the search.
+    static func join(_ ssid: String, dev: String, reason: String, recovery: Recovery? = nil) -> Bool {
+        if recovery?.onlineBeforeJoin() == true {
+            log("online before trying \(ssid): stopping")
+            return true
+        }
+        if ssid == hotspotSSID && InstantHotspot.available {
+            if let verified = activatePhone(reason: reason, recovery: recovery) { return verified }
+            // Discovery can take seconds. Don't race a system recovery.
+            if recovery?.onlineBeforeJoin() == true { return true }
+        }
         let start = Date()
         let (rc, out) = run(networksetup, ["-setairportnetwork", dev, ssid], timeout: 40)
         // networksetup can exit 0 on failure; its message is the real result.
@@ -787,10 +922,15 @@ enum NetGuard {
             // trying again: a second attempt would drop a good connection.
             if settledOn(ssid, since: start) {
                 if !isMobile(ssid) { return true }  // a moving network still gets its speed check
-            } else if stopIfOnline && goodNow(snapshot()) {
-                return false  // the caller sees the connection and stops
-            } else if isMobile(ssid) || snapshot().ssid == ssid || !associateByName(ssid) {
-                recentFailures[ssid] = Date()
+            } else if recovery != nil && goodNow(snapshot()) {
+                return true
+            } else if reason == "upgrade" && ssid == hotspotSSID {
+                // A second SSID association cannot request Continuity activation.
+                // It can disconnect an auto-join after networksetup failed.
+                log("hotspot upgrade failed: skipping duplicate association")
+                return false
+            } else if isMobile(ssid) || snapshot().ssid == ssid || !associateByName(ssid, recovery: recovery) {
+                recordJoinFailure(ssid, output: out, recovering: recovery != nil)
                 mobileFailed(ssid, why: "join")
                 return false
             }
@@ -799,9 +939,16 @@ enum NetGuard {
         let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
         var waited = 0
         while waited <= wait {
-            let (iface, router) = primaryRoute()
             if internetOK() {
-                // networksetup just put us on `ssid`: remember its router.
+                let (iface, router) = primaryRoute()
+                // macOS can win the race even after a successful command.
+                // Never label a different Wi-Fi router as the phone.
+                if iface != dev { return false }
+                if let actual = currentSSID() ?? router.flatMap({ routerMap()[$0] }), actual != ssid {
+                    if let router { remember(router: router, ssid: actual) }
+                    log("join target \(ssid) but online on \(actual): not confirmed")
+                    return false
+                }
                 if iface == dev, let router { remember(router: router, ssid: ssid) }
                 log(String(format: "joined %@ online after %.1fs router=%@", ssid, Date().timeIntervalSince(start), router ?? "-"))
                 if isMobile(ssid) {
@@ -809,18 +956,18 @@ enum NetGuard {
                     let kbps = downloadKbps()
                     log("speed on \(ssid): \(kbps.map { "\(Int($0)) kbit/s" } ?? "failed") (need \(Int(min)))")
                     if (kbps ?? 0) < min {
-                        recentFailures[ssid] = Date()
+                        failedUntil[ssid] = Date().addingTimeInterval(600)
                         mobileFailed(ssid, why: "slow")
                         return false
                     }
                     mobileFails[ssid] = nil
                 }
-                recentFailures[ssid] = nil
+                failedUntil[ssid] = nil
                 return true
             }
             sleep(2); waited += 2
         }
-        recentFailures[ssid] = Date()
+        failedUntil[ssid] = Date().addingTimeInterval(600)
         mobileFailed(ssid, why: "no internet")
         log("joined \(ssid) but still offline after \(wait)s")
         return false
@@ -830,55 +977,68 @@ enum NetGuard {
     /// the Mac is on `ssid` with internet anyway.
     static func settledOn(_ ssid: String, since start: Date) -> Bool {
         let wait = intEnv("LIDGUARD_NET_SETTLE_WAIT", 15)
-        var waited = 0
+        let deadline = ProcessInfo.processInfo.systemUptime + Double(wait)
         while true {
             let s = snapshot()
             if s.online && s.ssid == ssid {
                 lastKeeperJoin = (ssid, Date())
-                recentFailures[ssid] = nil
+                failedUntil[ssid] = nil
                 log(String(format: "join of %@ reported an error but the Mac is on it with internet (%.1fs): ok", ssid, Date().timeIntervalSince(start)))
                 return true
             }
-            if waited >= wait { return false }
-            sleep(2); waited += 2
+            if ProcessInfo.processInfo.systemUptime >= deadline { return false }
+            sleep(1)
         }
     }
 
+    enum SwitchResult { case online, failed, emptyScan }
+
     /// Try candidates in order until one is online.
-    static func switchTo(_ mode: Mode, ssid: String?, reason: String) -> Bool {
-        guard let dev = wifiDevice() else { log("switch skipped: no Wi-Fi device"); return false }
-        if powerOnIfNeeded(dev, acceptAny: mode == .auto) { return true }
-        let list = candidates(mode, ssid: ssid, dev: dev)
-        if list.isEmpty { log("switch \(mode.rawValue) reason=\(reason): no visible saved network"); return false }
-        let recovering = mode == .auto
-        var hotspotTried = false  // tried while it was there to be seen
-        for name in list {
-            // macOS may have connected by itself meanwhile: another join would cut it.
-            if recovering {
-                let now = snapshot()
-                if goodNow(now) {
-                    log("online on \(now.ssid ?? "?") before trying \(name): stopping")
-                    return true
+    static func switchTo(_ mode: Mode, ssid: String?, reason: String,
+                         allowBlindHotspot: Bool = true) -> SwitchResult {
+        guard let dev = wifiDevice() else { log("switch skipped: no Wi-Fi device"); return .failed }
+        if powerOnIfNeeded(dev, acceptAny: mode == .auto) { return .online }
+        let recovery = mode == .auto ? Recovery(dev) : nil
+        let plan = candidates(mode, ssid: ssid, dev: dev,
+                              diagnostic: reason.hasPrefix("offline attempt=") ? reason : nil)
+        if plan.names.isEmpty { log("switch \(mode.rawValue) reason=\(reason): no visible saved network") }
+        var hotspotTried = false
+        for name in plan.names {
+            if name == hotspotSSID {
+                if hotspotTried { continue }
+                hotspotTried = plan.hotspotSeen
+                if !hotspotTried && !allowBlindHotspot {
+                    if InstantHotspot.available {
+                        if recovery?.onlineBeforeJoin() == true { return .online }
+                        if let verified = activatePhone(reason: reason, recovery: recovery) {
+                            if verified || goodNow(snapshot()) { return .online }
+                            hotspotTried = true
+                        }
+                    }
+                    if InstantHotspot.enabled && !InstantHotspot.available {
+                        log("hotspot unseen: direct activation unavailable cause=accessibility-denied")
+                    } else {
+                        log("hotspot unseen: leaving activation to macOS this pass")
+                    }
+                    continue
                 }
             }
-            if name == hotspotSSID && probeByName(name) { hotspotTried = true }
-            if join(name, dev: dev, reason: reason, stopIfOnline: recovering) { return true }
-            // Whatever the command said, if the Mac is online now, stop here:
-            // the next join would only cut a working connection.
+            if join(name, dev: dev, reason: reason, recovery: recovery) { return .online }
             let now = snapshot()
             if goodNow(now) {
                 log("online on \(now.ssid ?? "?") after trying \(name): stopping")
-                return true
+                // A failed manual pick must not pin an unrelated working network.
+                return recovery != nil || now.ssid == name ? .online : .failed
             }
-            // The hotspot may show up while other networks are being tried.
-            if recovering && !hotspotTried && name != hotspotSSID && list.contains(hotspotSSID)
+            // A failed candidate may have taken long enough for the phone to appear.
+            if recovery != nil && !hotspotTried && name != hotspotSSID && plan.names.contains(hotspotSSID)
                 && probeByName(hotspotSSID) {
                 hotspotTried = true
                 log("\(hotspotSSID) appeared after \(name): trying it now")
-                if join(hotspotSSID, dev: dev, reason: reason, stopIfOnline: true) { return true }
+                if join(hotspotSSID, dev: dev, reason: reason, recovery: recovery) { return .online }
             }
         }
-        return false
+        return plan.signals?.isEmpty == true && !hotspotTried ? .emptyScan : .failed
     }
 
     /// For agents. auto: change nothing while online. hotspot / wifi: manual
@@ -901,7 +1061,7 @@ enum NetGuard {
         if fd >= 0 { flock(fd, LOCK_EX) }
         defer { if fd >= 0 { flock(fd, LOCK_UN); close(fd) } }
         log("\(mode.rawValue) requested\(ssid.map { " ssid=\($0)" } ?? ""): " + s.line)
-        var ok = switchTo(mode, ssid: ssid, reason: "manual-\(mode.rawValue)")
+        var ok = switchTo(mode, ssid: ssid, reason: "manual-\(mode.rawValue)") == .online
         if !ok && mode != .auto && !snapshot().online {
             // A manual switch must not leave the Mac offline.
             log("manual \(mode.rawValue) failed and offline: falling back to auto")
@@ -1024,9 +1184,12 @@ final class NetKeeper {
         var upgradeFails: [String: Int] = [:]
         var lastLine = ""
         var lastSSID: String?
+        var previousNetworkAt = ProcessInfo.processInfo.systemUptime
         var switches: [Date] = []        // every change of network, ours or not
         var frozenUntil = Date.distantPast
         var nextCycle = Date.distantPast
+        var outageStarted = false
+        var cycled = false
         let cycleEvery = g.intEnv("LIDGUARD_NET_CYCLE_EVERY", 300)
         var lastLid = readLidState()
 
@@ -1044,6 +1207,21 @@ final class NetKeeper {
                 s = g.snapshot()
             }
             if s.line != lastLine { g.log("state " + s.line); lastLine = s.line }
+            // A manual switch also reads and writes the retry history.
+            if s.online {
+                _ = withOpLock {
+                    if s.onWifi, !s.isHotspot, s.rank == nil, let name = s.ssid, !g.isMobile(name) {
+                        g.lastWorkingFallback = (name, Date())
+                        g.failedUntil[name] = nil
+                    } else {
+                        g.lastWorkingFallback = nil
+                    }
+                }
+            }
+            if s.isHotspot && s.online {
+                blockedUntil[g.hotspotSSID] = nil
+                upgradeFails[g.hotspotSSID] = nil
+            }
             let lid = readLidState()
             if lid != lastLid { g.log("lid \(lid.rawValue)"); lastLid = lid; if lid == .open { wake.signal() } }
             publish(s, busy: false)
@@ -1058,7 +1236,7 @@ final class NetKeeper {
                     let ours = g.lastKeeperJoin.map { $0.ssid == cur && Date().timeIntervalSince($0.at) < 90 } ?? false
                     if ours {
                         lastSwitch = Date()
-                    } else if g.looksLikeUserPick() {
+                    } else if g.looksLikeUserPick(sincePreviousNetwork: ProcessInfo.processInfo.systemUptime - previousNetworkAt) {
                         if s.online && g.activePin() != cur {
                             g.setPin(cur)
                             g.log("user switch to \(cur) (lid open, input \(Int(g.userIdleSeconds()))s ago): holding it for \(g.intEnv("LIDGUARD_NET_PIN", 1800))s")
@@ -1071,6 +1249,7 @@ final class NetKeeper {
                 }
                 lastSSID = cur
             }
+            if s.ssid != nil { previousNetworkAt = ProcessInfo.processInfo.systemUptime }
             switches = switches.filter { Date().timeIntervalSince($0) < flapWindow }
             if switches.count >= flapLimit && frozenUntil < Date() {
                 frozenUntil = Date().addingTimeInterval(flapFreeze)
@@ -1082,8 +1261,22 @@ final class NetKeeper {
             if !s.online {
                 wait = offlinePoll
                 candidate = nil; candidateHits = 0
+                if !outageStarted {
+                    outageStarted = true
+                    cycled = false
+                    // No operation lock during this window. Manual picks and
+                    // route notifications still work, and retries cannot renew it.
+                    let grace = g.intEnv("LIDGUARD_NET_HOTSPOT_GRACE", 15)
+                    if grace > 0, s.wifiPower, !g.isMobile(s.ssid),
+                       g.ranking().contains(g.hotspotSSID) {
+                        nextAttempt = Date().addingTimeInterval(Double(grace))
+                        g.log("waiting \(grace)s for macOS hotspot recovery before scanning")
+                    }
+                }
                 // The network that just lost the internet goes to the back of the line.
-                if let cur = s.ssid, attempts == 0 { g.recentFailures[cur] = Date() }
+                if let cur = s.ssid, attempts == 0 {
+                    _ = withOpLock { g.failedUntil[cur] = Date().addingTimeInterval(600) }
+                }
                 if Date() >= nextAttempt {
                     attempts += 1
                     var ok = false
@@ -1092,13 +1285,17 @@ final class NetKeeper {
                         let pulse = NetGuard.ActivityPulse()
                         if readLidState() == .closed { pulse.begin() }
                         defer { pulse.end() }
-                        g.log("offline attempt=\(attempts) " + g.offlineDiagnostics())
-                        ok = g.switchTo(.auto, ssid: nil, reason: "offline attempt=\(attempts)")
-                        // Still nothing after two tries: restart Wi-Fi, at most every 5 minutes.
-                        if !ok && attempts >= 2 && Date() >= nextCycle && !g.goodNow(g.snapshot()) {
-                            nextCycle = Date().addingTimeInterval(TimeInterval(cycleEvery))
-                            ok = g.cycleWifi(reason: "offline attempt=\(attempts)")
-                            if !ok { ok = g.switchTo(.auto, ssid: nil, reason: "after wifi restart") }
+                        let reason = "offline attempt=\(attempts)"
+                        let result = g.switchTo(.auto, ssid: nil, reason: reason, allowBlindHotspot: attempts == 1)
+                        ok = result == .online
+                        if !ok && !stopFlag && attempts >= 2 && !cycled && Date() >= nextCycle {
+                            if result != .emptyScan {
+                                g.log("wifi restart skipped: scan not confirmed empty")
+                            } else if let restored = g.cycleWifi(reason: reason) {
+                                cycled = true
+                                nextCycle = Date().addingTimeInterval(TimeInterval(cycleEvery))
+                                ok = restored
+                            }
                         }
                     }
                     if !ran {
@@ -1117,6 +1314,7 @@ final class NetKeeper {
                     }
                 }
             } else {
+                outageStarted = false
                 if attempts > 0 { g.log("recovered after \(attempts) attempt(s)") }
                 attempts = 0; nextAttempt = .distantPast
                 // Unstable connection: the internet keeps dropping for a moment.
@@ -1138,9 +1336,11 @@ final class NetKeeper {
                     var moved: String?
                     let ran = withOpLock {
                         guard let dev = g.wifiDevice() else { return }
-                        let air = g.visibleNetworks()
-                        let targets = g.candidates(.auto, ssid: nil, dev: dev).filter {
-                            $0 != cur && (air?[$0] ?? 0) >= g.usableRSSI
+                        let plan = g.candidates(.auto, ssid: nil, dev: dev)
+                        let targets = plan.names.filter {
+                            // The connection recovered. A blind SSID join could drop it again.
+                            if $0 == g.hotspotSSID && !plan.hotspotSeen { return false }
+                            return $0 != cur && (plan.signals?[$0] ?? 0) >= g.usableRSSI
                         }
                         g.log("unstable on \(cur) (\(flaky.count) drops in \(Int(flakyWindow))s): trying [\(targets.joined(separator: ", "))]")
                         for t in targets {
@@ -1148,7 +1348,7 @@ final class NetKeeper {
                             let now = g.snapshot()
                             if now.online && now.ssid != cur { moved = now.ssid ?? t; break }
                         }
-                        if moved == nil && !g.snapshot().online && !g.join(cur, dev: dev, reason: "unstable-back") {
+                        if !targets.isEmpty && moved == nil && !g.snapshot().online && !g.join(cur, dev: dev, reason: "unstable-back") {
                             _ = g.switchTo(.auto, ssid: nil, reason: "unstable-back")
                         }
                     }
@@ -1159,7 +1359,8 @@ final class NetKeeper {
                 } else if s.onWifi && s.rank != 0 && Date() >= frozenUntil {
                     // Not on the top-ranked network: look for a better one. A strong,
                     // steady higher-ranked network wins even over a held pick.
-                    let every = candidate != nil ? max(1, scanEvery / 2) : scanEvery
+                    let unranked = s.rank == nil && s.ssid != nil
+                    let every = unranked ? min(10, scanEvery) : (candidate != nil ? max(1, scanEvery / 2) : scanEvery)
                     wait = min(wait, poll, every)
                     if Date().timeIntervalSince(lastScan) >= Double(every) - 0.5 {
                         lastScan = Date()
@@ -1170,6 +1371,14 @@ final class NetKeeper {
                         let saved = g.wifiDevice().map { g.savedNetworks($0) } ?? []
                         let ranking = g.ranking()
                         let limit = s.rank ?? ranking.count
+                        // A successful HTTP probe on public Wi-Fi used to hide
+                        // the phone indefinitely if only a directed scan saw it.
+                        if unranked, ranking.contains(g.hotspotSSID), air[g.hotspotSSID] == nil,
+                           (blockedUntil[g.hotspotSSID] ?? .distantPast) <= Date(),
+                           let r = g.signalByName(g.hotspotSSID), r < 0 {
+                            air[g.hotspotSSID] = r
+                            g.log("hotspot found by name on unranked Wi-Fi (\(r)dBm)")
+                        }
                         // On phone data, ask for the better networks by name too.
                         if s.isHotspot {
                             for n in ranking.prefix(limit)
@@ -1179,8 +1388,28 @@ final class NetKeeper {
                         }
                         pulse.end()
                         let better = ranking.prefix(limit).first {
-                            (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (saved.contains($0))
+                            (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (air[$0] ?? 0) < 0
+                                && (saved.contains($0) || $0 == g.hotspotSSID)
                                 && (blockedUntil[$0] ?? .distantPast) <= Date() && g.mobileAllowed($0)
+                        }
+                        // A dormant Instant Hotspot has no RSSI yet. Only
+                        // Settings can prove that the named phone is available.
+                        let phone = g.hotspotSSID
+                        if better == nil, unranked, !userHeld, !s.isHotspot,
+                           ranking.contains(phone), air[phone] == nil,
+                           (blockedUntil[phone] ?? .distantPast) <= Date(),
+                           InstantHotspot.available {
+                            var request: Bool?
+                            _ = withOpLock {
+                                request = g.activatePhone(reason: "unranked", expected: s,
+                                                          cancelled: { self.stopFlag })
+                            }
+                            if let confirmed = request {
+                                candidate = nil; candidateHits = 0; lastLine = ""
+                                if confirmed { lastSwitch = Date() }
+                                if !stopFlag { sleepInterruptible(1) }
+                                continue
+                            }
                         }
                         if let better, better != s.ssid {
                             if better != candidate { candidateSince = Date() }
@@ -1201,7 +1430,13 @@ final class NetKeeper {
                         let needed = candidate == nil || g.isMobile(candidate) ? upgradeHits
                             : (candidate.flatMap { air[$0] } ?? Int.min) >= g.upgradeStrongRSSI ? 1
                             : min(2, upgradeHits)
-                        let dwellLeft = max(0, Double(minDwell) - Date().timeIntervalSince(lastSwitch))
+                        // Do not wait out the normal dwell after an accidental
+                        // weak auto-join. Preserve explicit holds and backoff.
+                        let weakFallback = unranked && !userHeld &&
+                            (s.ssid.flatMap { air[$0] } ?? 0) < g.upgradeStrongRSSI
+                        let rescue = weakFallback && candidate == g.hotspotSSID
+                            && (air[g.hotspotSSID] ?? Int.min) >= g.upgradeStrongRSSI
+                        let dwellLeft = rescue ? 0 : max(0, Double(minDwell) - Date().timeIntervalSince(lastSwitch))
                         let dwellOK = dwellLeft == 0
                         // Why we move or not, whenever it changes.
                         let seen = ranking.prefix(limit).compactMap { n -> String? in
@@ -1222,13 +1457,47 @@ final class NetKeeper {
                             g.log("\(target) strong for \(Int(steadyFor))s; returning after \(Int(mobileReturn))s")
                         }
                         // Join only on a scan that just saw it.
-                        if let target = candidate, candidateMisses == 0, candidateHits >= needed, dwellOK, longEnough {
+                        if let target = candidate, candidateMisses == 0, candidateHits >= needed, dwellOK, longEnough,
+                           !(target == g.hotspotSSID && userHeld && InstantHotspot.enabled) {
                             publish(s, busy: true)
                             var moved = false
+                            // A missing Settings row is a discovery miss, not a
+                            // failed Wi-Fi association. Never issue a second SSID
+                            // command on a working fallback or charge upgrade backoff.
+                            let useSettings = target == g.hotspotSSID && InstantHotspot.enabled
+                            var attempted = false
                             let from = s.ssid
                             let ran = withOpLock {
                                 guard let dev = g.wifiDevice() else { return }
+                                // A directed scan can find the phone *because* macOS
+                                // just activated it. Never join from a stale snapshot.
+                                if useSettings && (!InstantHotspot.available || !g.settingsReady) { return }
+                                if target == g.hotspotSSID {
+                                    let delay = g.intEnv("LIDGUARD_NET_HOTSPOT_SETTLE", 5)
+                                    let end = ProcessInfo.processInfo.systemUptime + Double(delay)
+                                    while !stopFlag && ProcessInfo.processInfo.systemUptime < end {
+                                        Thread.sleep(forTimeInterval: 0.25)
+                                    }
+                                }
+                                guard !stopFlag else { return }
+                                let (iface, router) = g.primaryRoute()
+                                guard iface == dev, router == s.router,
+                                      g.currentSSID().map({ $0 == from }) ?? true else {
+                                    g.log("network changed during scan: cancelled upgrade to \(target)")
+                                    return
+                                }
+                                if useSettings {
+                                    guard let confirmed = g.activatePhone(reason: "upgrade", expected: s,
+                                                                          cancelled: { self.stopFlag }) else { return }
+                                    moved = confirmed
+                                    // The activation path has its own retry timer.
+                                    // Let the next snapshot handle any new outage.
+                                    attempted = confirmed
+                                    return
+                                }
+                                attempted = true
                                 g.log("upgrade \(from ?? "?")(rank \(s.rank.map { "\($0 + 1)" } ?? "-")) -> \(target)(rank \((ranking.firstIndex(of: target) ?? 0) + 1))")
+                                let recovery = g.Recovery(dev)
                                 moved = g.join(target, dev: dev, reason: "upgrade")
                                 let now = g.snapshot()
                                 if !moved && now.online && now.ssid == target && g.mobileAllowed(target) {
@@ -1238,12 +1507,18 @@ final class NetKeeper {
                                     // moves on from there, without cutting it now.
                                     g.log("upgrade to \(target) not confirmed, but online on \(now.ssid ?? "?"): no rollback")
                                 } else if !moved {
-                                    // The target has no internet: go straight back.
-                                    let back = from.map { g.join($0, dev: dev, reason: "upgrade-rollback") } ?? false
+                                    // macOS may have picked a third network after an error.
+                                    // Leave time for DHCP and DNS before rolling back.
+                                    let back = from.map {
+                                        g.join($0, dev: dev, reason: "upgrade-rollback",
+                                               recovery: now.ssid == target ? nil : recovery)
+                                    } ?? false
                                     if !back { _ = g.switchTo(.auto, ssid: nil, reason: "upgrade-rollback") }
                                 }
                             }
-                            if ran {
+                            if ran && !attempted {
+                                candidate = nil; candidateHits = 0; wait = useSettings ? every : 1
+                            } else if ran {
                                 lastSwitch = Date(); lastLine = ""; wait = 1
                                 candidate = nil; candidateHits = 0
                                 if moved {

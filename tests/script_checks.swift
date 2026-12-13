@@ -18,6 +18,12 @@ func run(_ path: String, _ args: [String], stdin: String? = nil) -> (Int32, Stri
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
 }
 
+let resume = ["--resume-closed-until", "1900", "--open-unlimited"]
+check("restore exact deadline", resumeDeadline(resume, now: 1000) == 1900)
+check("reject expired timer", resumeDeadline(resume, now: 2000) == nil)
+check("reject excessive timer", resumeDeadline(["--resume-closed-until", "99999", "--open-unlimited"], now: 1000) == nil)
+check("no implicit restore", resumeDeadline([], now: 1000) == nil)
+
 let weirdExe = "/Users/a b/Applications/잠자기 '방지'.app/Contents/MacOS/lidguard"
 let weirdDir = "/Users/a b/Library/Application Support/lid\"guard'"
 for (unlimited, acOnly, arm) in [(false, false, true), (true, true, false), (false, true, true)] {

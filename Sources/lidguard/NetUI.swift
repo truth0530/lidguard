@@ -44,7 +44,12 @@ extension AppDelegate {
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         netStatusLabel = status
 
-        let card = NSStackView(views: [header, status])
+        let warning = NSTextField(labelWithString: "")
+        warning.font = .systemFont(ofSize: 11, weight: .semibold)
+        warning.textColor = .systemOrange
+        warning.isHidden = true
+        netWarningLabel = warning
+        let card = NSStackView(views: [header, status, warning])
         card.orientation = .vertical
         card.alignment = .leading
         card.spacing = 4
@@ -110,6 +115,15 @@ extension AppDelegate {
         let auto = NSMenuItem(title: "자동 (순위대로)", action: nil, keyEquivalent: "")
         auto.representedObject = "auto"
         menu.addItem(auto)
+        let instant = NSMenuItem(title: "개인용 핫스팟 직접 연결", action: nil, keyEquivalent: "")
+        instant.representedObject = "instant"
+        instant.state = InstantHotspot.enabled ? .on : .off
+        menu.addItem(instant)
+        if InstantHotspot.enabled && !InstantHotspot.trusted {
+            let grant = NSMenuItem(title: "손쉬운 사용 권한 설정…", action: nil, keyEquivalent: "")
+            grant.representedObject = "permission"
+            menu.addItem(grant)
+        }
         menu.addItem(.separator())
         for (i, name) in NetGuard.ranking().enumerated() {
             let item = NSMenuItem(title: "\(i + 1). \(name)", action: nil, keyEquivalent: "")
@@ -120,6 +134,22 @@ extension AppDelegate {
 
     @objc func netSwitchChosen(_ sender: NSPopUpButton) {
         guard let what = sender.selectedItem?.representedObject as? String else { return }
+        if what == "instant" || what == "permission" {
+            if what == "instant" {
+                do { try InstantHotspot.configure(!InstantHotspot.enabled) }
+                catch { netStatusLabel?.stringValue = "핫스팟 설정 저장 실패"; return }
+            }
+            if InstantHotspot.enabled && !InstantHotspot.trusted {
+                InstantHotspot.requestPermission()
+                if what == "permission",
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            checkKeeperHealth(force: true)
+            netKeeper.poke()
+            return
+        }
         netStatusLabel?.stringValue = "바꾸는 중…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if what == "auto" {
@@ -202,7 +232,7 @@ final class NetRankingWindowController: NSWindowController, NSTableViewDataSourc
         scroll.borderType = .bezelBorder
 
         let note = NSTextField(wrappingLabelWithString:
-            "잡히는 것 중 가장 높은 순위에 붙습니다. 하나도 안 잡히면 저장된 다른 와이파이로 버티다가, 순위에 있는 네트워크가 보이면 그쪽으로 옮깁니다.")
+            "순위에 있는 와이파이와 아이폰 핫스팟을 먼저 시도합니다. 순위 밖에서는 신호가 강한 저장망 한 곳만 시도하고, 핫스팟을 다시 찾습니다.")
         note.font = NSFont.systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
 

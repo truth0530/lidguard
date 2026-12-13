@@ -73,3 +73,10 @@ func readUserRequest(_ path: String, uid: uid_t, dir: String) -> String? {
     guard n >= 0 else { return nil }
     return String(decoding: buf[0..<n], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 }
+
+/// Opt in only on this launch. Reject expired or unbounded closed-lid requests.
+func resumeDeadline(_ args: [String], now: Int) -> Int? {
+    guard args.count == 3, args[0] == "--resume-closed-until", args[2] == "--open-unlimited",
+          let epoch = Int(args[1]), epoch >= now + 60, epoch <= now + 6 * 3600 else { return nil }
+    return epoch
+}
