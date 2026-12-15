@@ -364,6 +364,44 @@ net status | grep -q "keep=Office"
 net hotspot >/dev/null
 net status | grep -q "keep=" && fail "keep survived a hotspot request"
 
+# 16k) by voice: a numbered list, connect by number, and the result
+reset
+air "$HOTSPOT" -50 Office -55 Elsewhere -60
+printf 'CafeFree\t-65\topen\n' >>"$TMP/scan"
+export LIDGUARD_NET_CONNECT_DELAY=0 LIDGUARD_NET_CONNECT_TIMEOUT=4
+keeper; sleep 0.5
+net list >"$TMP/list.out" || fail "list failed: $(cat "$TMP/list.out")"
+grep -q "^2. Office · .*저장됨" "$TMP/list.out" || fail "list: $(cat "$TMP/list.out")"
+grep -q "Elsewhere · .*암호 필요" "$TMP/list.out" || fail "no password mark"
+grep -q "CafeFree · .*열림" "$TMP/list.out" || fail "no open mark"
+net connect 2 | grep -q "Office" || fail "connect not accepted"
+wait_for 'net result | grep -q "성공: Office"' || fail "result: $(net result)"
+net status | grep -q "ssid=Office"
+net status | grep -q "keep=Office" || fail "asked network not kept"
+
+# 16l) a network without internet: back to the previous Wi-Fi
+echo CafeFree >"$TMP/dead"
+net connect CafeFree >/dev/null
+wait_for 'net result | grep -q "실패: CafeFree.*Office(으)로 돌아왔습니다"' || fail "no return: $(net result)"
+net status | grep -q "online=yes .*ssid=Office"
+grep -q -- "-removepreferredwirelessnetwork en0 CafeFree" "$TMP/ns.log" || fail "open network not forgotten"
+
+# 16m) previous one is gone too: the hotspot
+echo CafeFree >"$TMP/dead"; air "$HOTSPOT" -50; printf 'CafeFree\t-65\topen\n' >>"$TMP/scan"
+net connect CafeFree >/dev/null
+wait_for 'net result | grep -q "실패: CafeFree.*$HOTSPOT(으)로 돌아왔습니다"' || fail "no hotspot: $(net result)"
+
+# 16n) a protected network that is not saved is refused
+air "$HOTSPOT" -50 Elsewhere -60
+{ net connect Elsewhere || true; } | grep -q "connect-failed" || fail "joined a protected unsaved network"
+no_unsaved
+stop_keeper
+unset LIDGUARD_NET_CONNECT_DELAY LIDGUARD_NET_CONNECT_TIMEOUT
+
+# 16o) no app running: says so
+reset
+{ LIDGUARD_NET_REPLY_WAIT=2 net list || true; } | grep -q "list-failed" || fail "no timeout message"
+
 # 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which
 #     is not in the general scan but answers by name (Instant Hotspot)
 reset

@@ -143,6 +143,8 @@ enum NetGuard {
             if let k = keptNetwork() { extra += " keep=\(k)" }
             print(s.line + extra + " · " + s.korean)
             return s.online ? 0 : 1
+        case "list", "result":
+            return NetRemote.command(args)
         case "keep":
             // keep [SSID|off]: hold on to this Wi-Fi instead of going to the phone.
             if args.count > 1 && args[1] == "off" {
@@ -158,6 +160,8 @@ enum NetGuard {
             keep(name, why: "asked")
             print("keep \(name)")
             return 0
+        case "connect" where args.count > 1:
+            return NetRemote.command(args)
         case "auto", "connect":
             clearPin()
             dropKeep("auto requested")
@@ -211,6 +215,7 @@ enum NetGuard {
             pthread_sigmask(SIG_BLOCK, &set, nil)
             let k = NetKeeper()
             guard k.start() else { print("already-running"); return 0 }
+            Thread { while true { NetRemote.poll(); usleep(200_000) } }.start()
             var sig: Int32 = 0
             sigwait(&set, &sig)
             k.stop()
@@ -220,7 +225,7 @@ enum NetGuard {
             return 0
         default:
             FileHandle.standardError.write(
-                "usage: lidguard --net status|auto|hotspot|instant [on|off|status|inspect|request]|wifi [SSID]|keep [SSID|off]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
+                "usage: lidguard --net status|auto|hotspot|instant [on|off|status|inspect|request]|wifi [SSID]|keep [SSID|off]|list|connect <번호|이름|hotspot>|result|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
             return 2
         }
     }

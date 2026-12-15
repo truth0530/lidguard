@@ -777,6 +777,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Everything here is native (IOKit, kill(2), file reads): no process is spawned per second.
     func tick() {
         let now = nowEpoch()
+        NetRemote.poll()  // `lidguard --net list|connect` from the voice relay
         // 해제 requested from outside the window (same effect as the button).
         if isSessionActive, !isStopping, !isStarting, access(stopPath, F_OK) == 0 {
             stopPressed()
