@@ -168,6 +168,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var netStatusLabel: NSTextField?
     var netAutoCheck: NSButton?
     var netSwitchPopup: NSPopUpButton?
+    var netKeepCandidate: String?
+    var netKeepMenuKey = ""
     var rankingController: NetRankingWindowController?
     var locationManager: CLLocationManager?
     var netDown = false

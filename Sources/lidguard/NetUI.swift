@@ -96,6 +96,15 @@ extension AppDelegate {
         if busy { text += " · 바꾸는 중…" }
         if let pin = NetGuard.activePin() { text += " · 수동 \(pin) 유지 중" }
         if !keeperOn { text += " · 자동 전환 꺼짐" }
+        let kept = NetGuard.keptNetwork()
+        if let k = kept, k == s.ssid { text += " · \(k) 유지 중" }
+        let candidate = s.onWifi && !s.isHotspot ? s.ssid : nil
+        let menuKey = "\(candidate ?? "")|\(kept ?? "")"
+        if menuKey != netKeepMenuKey {
+            netKeepMenuKey = menuKey
+            netKeepCandidate = candidate
+            rebuildSwitchMenu()
+        }
         netStatusLabel?.stringValue = text
         netStatusLabel?.textColor = s.online ? .secondaryLabelColor : .systemOrange
         let down = keeperOn && !s.online
@@ -124,6 +133,12 @@ extension AppDelegate {
             grant.representedObject = "permission"
             menu.addItem(grant)
         }
+        if let current = netKeepCandidate {
+            let keep = NSMenuItem(title: "이 와이파이 유지 (\(current))", action: nil, keyEquivalent: "")
+            keep.representedObject = "keep"
+            keep.state = NetGuard.keptNetwork() == current ? .on : .off
+            menu.addItem(keep)
+        }
         menu.addItem(.separator())
         for (i, name) in NetGuard.ranking().enumerated() {
             let item = NSMenuItem(title: "\(i + 1). \(name)", action: nil, keyEquivalent: "")
@@ -134,6 +149,13 @@ extension AppDelegate {
 
     @objc func netSwitchChosen(_ sender: NSPopUpButton) {
         guard let what = sender.selectedItem?.representedObject as? String else { return }
+        if what == "keep", let current = netKeepCandidate {
+            if NetGuard.keptNetwork() == current { NetGuard.dropKeep("panel") }
+            else { NetGuard.keep(current, why: "panel") }
+            rebuildSwitchMenu()
+            netKeeper.poke()
+            return
+        }
         if what == "instant" || what == "permission" {
             if what == "instant" {
                 do { try InstantHotspot.configure(!InstantHotspot.enabled) }

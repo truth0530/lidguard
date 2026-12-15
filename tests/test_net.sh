@@ -324,6 +324,46 @@ net auto | grep -q '^connected .*network=hotspot' || fail "did not take the hots
 [ "$(joined | tr '\n' '|')" = "$HOTSPOT|KTX-WiFi-Free|$HOTSPOT|" ] || fail "wrong order: $(joined | tr '\n' '|')"
 grep -q "appeared after KTX-WiFi-Free" "$TMP/net.log" || fail "no appearance record"
 
+# 16g) an unranked Wi-Fi in use (lid open, real input) is kept although the hotspot is near
+reset
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+IDLE=1 keeper
+wait_for 'grep -qs "keeping Office (in use)" "$TMP/net.log"' || fail "not kept"
+sleep 3
+[ "$(joins)" = 0 ] || fail "left a kept network: $(joined | tr '\n' '|')"
+# ...and forgotten once it drops: the hotspot takes over
+air "$HOTSPOT" -50; offline
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "no hotspot after the kept network died"
+grep -q "no longer keeping Office" "$TMP/net.log" || fail "keep not dropped"
+stop_keeper
+
+# 16h) joined in the bag (lid closed): not kept, the phone wins
+reset
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+LIDGUARD_FAKE_CLAMSHELL=Yes IDLE=1 keeper
+wait_for '[ "$(last_join)" = "$HOTSPOT" ]' || fail "kept a network nobody used"
+stop_keeper
+
+# 16i) keep by command holds with the lid closed; a strong ranked Wi-Fi still wins
+reset
+net rank set Home "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+net keep Office | grep -qx "keep Office"
+LIDGUARD_FAKE_CLAMSHELL=Yes keeper
+sleep 4
+[ "$(joins)" = 0 ] || fail "left a network kept by command"
+air "$HOTSPOT" -50 Office -50 Home -50
+wait_for '[ "$(last_join)" = Home ]' || fail "ranked Home did not win over keep"
+stop_keeper
+
+# 16j) asking for the hotspot forgets the kept network
+reset
+air "$HOTSPOT" -50 Office -50; on Office; net learn Office >/dev/null
+net keep >/dev/null
+net status | grep -q "keep=Office"
+net hotspot >/dev/null
+net status | grep -q "keep=" && fail "keep survived a hotspot request"
+
 # 17) offline: a weak higher-ranked Wi-Fi (-82) comes after the hotspot, which
 #     is not in the general scan but answers by name (Instant Hotspot)
 reset

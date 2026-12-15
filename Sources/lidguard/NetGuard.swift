@@ -73,6 +73,29 @@ enum NetGuard {
     static var mobilePath: String { dir + "/net_mobile" }
     static var legacyKnownPath: String { dir + "/net_known_routers" }
     static var pinPath: String { dir + "/net_pin" }
+    static var keepPath: String { dir + "/net_keep" }
+
+    // MARK: kept Wi-Fi
+    // An unranked Wi-Fi the user has actually used (or asked to keep). While it
+    // stays online it is not abandoned for the phone; losing it forgets it.
+
+    static func keptNetwork() -> String? {
+        guard let s = try? String(contentsOfFile: keepPath, encoding: .utf8) else { return nil }
+        let p = s.trimmingCharacters(in: .newlines).split(separator: "\t").map(String.init)
+        guard p.count == 2, let until = TimeInterval(p[1]), Date().timeIntervalSince1970 < until else { return nil }
+        return p[0]
+    }
+
+    static func keep(_ ssid: String, why: String) {
+        let until = Int(Date().timeIntervalSince1970) + intEnv("LIDGUARD_NET_KEEP", 43200)
+        if keptNetwork() != ssid { log("keeping \(ssid) (\(why)): not leaving it for the hotspot while it works") }
+        try? "\(ssid)\t\(until)\n".write(toFile: keepPath, atomically: true, encoding: .utf8)
+    }
+
+    static func dropKeep(_ why: String) {
+        if let k = keptNetwork() { log("no longer keeping \(k): \(why)") }
+        unlink(keepPath)
+    }
     static var networksetup: String { env["LIDGUARD_NETWORKSETUP"] ?? "/usr/sbin/networksetup" }
 
     static func intEnv(_ key: String, _ def: Int) -> Int {
@@ -117,10 +140,27 @@ enum NetGuard {
             let s = snapshot()
             var extra = " keeper=" + (keeperRunning() ? "running" : "stopped")
             if let p = activePin() { extra += " pin=\(p)" }
+            if let k = keptNetwork() { extra += " keep=\(k)" }
             print(s.line + extra + " · " + s.korean)
             return s.online ? 0 : 1
+        case "keep":
+            // keep [SSID|off]: hold on to this Wi-Fi instead of going to the phone.
+            if args.count > 1 && args[1] == "off" {
+                dropKeep("asked")
+                print("keep off")
+                return 0
+            }
+            let s = snapshot()
+            guard let name = args.count > 1 ? args[1] : (s.onWifi ? s.ssid : nil), name != hotspotSSID else {
+                print("keep-failed: 유지할 Wi-Fi가 없습니다")
+                return 1
+            }
+            keep(name, why: "asked")
+            print("keep \(name)")
+            return 0
         case "auto", "connect":
             clearPin()
+            dropKeep("auto requested")
             return switchCommand(.auto, ssid: nil)
         case "hotspot":
             return switchCommand(.hotspot, ssid: nil)
@@ -180,7 +220,7 @@ enum NetGuard {
             return 0
         default:
             FileHandle.standardError.write(
-                "usage: lidguard --net status|auto|hotspot|instant [on|off|status|inspect|request]|wifi [SSID]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
+                "usage: lidguard --net status|auto|hotspot|instant [on|off|status|inspect|request]|wifi [SSID]|keep [SSID|off]|rank [set SSID…]|mobile [set SSID…]|learn [SSID]\n".data(using: .utf8)!)
             return 2
         }
     }
@@ -771,6 +811,12 @@ enum NetGuard {
 
     /// A network change we did not make counts as the user's own pick only
     /// when the lid is open and recent input overlaps the network change.
+    /// Keyboard or trackpad use in the last 30 seconds, not our own activity pulse.
+    static func recentRealInput() -> Bool {
+        if let p = lastPulse, Date().timeIntervalSince(p) < 180 { return false }
+        return userIdleSeconds() < 30
+    }
+
     static func looksLikeUserPick(sincePreviousNetwork elapsed: TimeInterval) -> Bool {
         guard readLidState() == .open else { return false }
         if let p = lastPulse, Date().timeIntervalSince(p) < 180 { return false }
@@ -1089,8 +1135,10 @@ enum NetGuard {
         case .hotspot: already = s.online && s.isHotspot
         case .wifi: already = s.online && s.onWifi && !s.isHotspot && (ssid == nil || ssid == s.ssid)
         }
+        if mode == .hotspot { dropKeep("hotspot requested") }
         if already {
             if mode != .auto, let cur = s.ssid { setPin(cur) }
+            if mode == .wifi, s.rank == nil, let cur = s.ssid { keep(cur, why: "asked") }
             print("already " + s.line + " · " + s.korean)
             return 0
         }
@@ -1108,6 +1156,7 @@ enum NetGuard {
         let after = snapshot()
         if mode == .auto { ok = after.online }
         if ok, mode != .auto, let cur = after.ssid { setPin(cur) }
+        if ok, mode == .wifi, after.rank == nil, !after.isHotspot, let cur = after.ssid { keep(cur, why: "asked") }
         print((ok ? "connected " : "failed ") + after.line + " · " + after.korean)
         return ok ? 0 : 1
     }
@@ -1261,6 +1310,7 @@ final class NetKeeper {
                 upgradeFails[g.hotspotSSID] = nil
             }
             let lid = readLidState()
+            let lidBefore = lastLid
             if lid != lastLid { g.log("lid \(lid.rawValue)"); lastLid = lid; if lid == .open { wake.signal() } }
             publish(s, busy: false)
             if stopFlag { break }
@@ -1288,6 +1338,14 @@ final class NetKeeper {
                 lastSSID = cur
             }
             if s.ssid != nil { previousNetworkAt = ProcessInfo.processInfo.systemUptime }
+            // Used by hand: lid open (or only just closed) with real input.
+            if s.online, let cur = s.ssid {
+                if let k = g.keptNetwork(), k != cur { g.dropKeep("now on \(cur)") }
+                if s.onWifi, s.rank == nil, !s.isHotspot,
+                   lid == .open || lidBefore == .open, g.recentRealInput() {
+                    g.keep(cur, why: "in use")
+                }
+            }
             switches = switches.filter { Date().timeIntervalSince($0) < flapWindow }
             if switches.count >= flapLimit && frozenUntil < Date() {
                 frozenUntil = Date().addingTimeInterval(flapFreeze)
@@ -1316,6 +1374,7 @@ final class NetKeeper {
                     _ = withOpLock { g.failedUntil[cur] = Date().addingTimeInterval(600) }
                 }
                 if Date() >= nextAttempt {
+                    g.dropKeep("offline")
                     attempts += 1
                     var ok = false
                     publish(s, busy: true)
@@ -1363,6 +1422,9 @@ final class NetKeeper {
                 }
                 flaky = flaky.filter { Date().timeIntervalSince($0) < flakyWindow }
                 let userHeld = s.ssid != nil && g.activePin() == s.ssid
+                if flaky.count >= flakyLimit { g.dropKeep("unstable") }
+                let kept = s.ssid != nil && g.keptNetwork() == s.ssid
+                if kept && candidate == g.hotspotSSID { candidate = nil; candidateHits = 0 }
                 let dwellNow = Date().timeIntervalSince(lastSwitch) >= Double(minDwell)
                 if !flaky.isEmpty { wait = min(wait, 20) }  // watch an unstable network closely
                 if s.onWifi, let cur = s.ssid, flaky.count >= flakyLimit, !userHeld, dwellNow,
@@ -1411,7 +1473,7 @@ final class NetKeeper {
                         let limit = s.rank ?? ranking.count
                         // A successful HTTP probe on public Wi-Fi used to hide
                         // the phone indefinitely if only a directed scan saw it.
-                        if unranked, ranking.contains(g.hotspotSSID), air[g.hotspotSSID] == nil,
+                        if unranked, !kept, ranking.contains(g.hotspotSSID), air[g.hotspotSSID] == nil,
                            (blockedUntil[g.hotspotSSID] ?? .distantPast) <= Date(),
                            let r = g.signalByName(g.hotspotSSID), r < 0 {
                             air[g.hotspotSSID] = r
@@ -1429,11 +1491,12 @@ final class NetKeeper {
                             (air[$0] ?? Int.min) >= g.upgradeMinRSSI && (air[$0] ?? 0) < 0
                                 && (saved.contains($0) || $0 == g.hotspotSSID)
                                 && (blockedUntil[$0] ?? .distantPast) <= Date() && g.mobileAllowed($0)
+                                && !(kept && $0 == g.hotspotSSID)
                         }
                         // A dormant Instant Hotspot has no RSSI yet. Only
                         // Settings can prove that the named phone is available.
                         let phone = g.hotspotSSID
-                        if better == nil, unranked, !userHeld, !s.isHotspot,
+                        if better == nil, unranked, !kept, !userHeld, !s.isHotspot,
                            ranking.contains(phone), air[phone] == nil,
                            (blockedUntil[phone] ?? .distantPast) <= Date(),
                            InstantHotspot.available {
@@ -1470,7 +1533,7 @@ final class NetKeeper {
                             : min(2, upgradeHits)
                         // Do not wait out the normal dwell after an accidental
                         // weak auto-join. Preserve explicit holds and backoff.
-                        let weakFallback = unranked && !userHeld &&
+                        let weakFallback = unranked && !userHeld && !kept &&
                             (s.ssid.flatMap { air[$0] } ?? 0) < g.upgradeStrongRSSI
                         let rescue = weakFallback && candidate == g.hotspotSSID
                             && (air[g.hotspotSSID] ?? Int.min) >= g.upgradeStrongRSSI
