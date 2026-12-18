@@ -49,6 +49,15 @@ case "\$1" in
     echo "Wi-Fi Power (en0): On" >"$TMP/power"
     if [ -e "$TMP/autojoin" ]; then echo "en0 \$(router_of 'Cafe 5G')" >"$TMP/sig"; echo ok >"$TMP/http"; fi ;;
   -setairportnetwork)
+    if [ -s "$TMP/once" ] && [ "\$3" = "\$(cat "$TMP/once")" ]; then
+      : >"$TMP/once"; echo "Failed to join network \$3."; echo "Error: -3900  The operation couldn’t be completed. tmpErr"; exit 0
+    fi
+    if [ -s "$TMP/once-missing" ] && [ "\$3" = "\$(cat "$TMP/once-missing")" ]; then
+      : >"$TMP/once-missing"; echo "Could not find network \$3."; exit 0
+    fi
+    if [ -s "$TMP/always" ] && [ "\$3" = "\$(cat "$TMP/always")" ]; then
+      echo "Failed to join network \$3."; echo "Error: -3900  The operation couldn’t be completed. tmpErr"; exit 0
+    fi
     if [ -e "$TMP/transient" ] && [ "\$3" = "Cafe 5G" ]; then
       echo "Failed to join network \$3. Error: -3900 tmpErr"; exit 0
     fi
@@ -91,7 +100,7 @@ net() {
   LIDGUARD_NET_TRANSIENT_RETRY=2 LIDGUARD_NET_INSTANT_WAIT="${INSTANT_WAIT:-2}" LIDGUARD_NET_JOIN_WAIT=2 LIDGUARD_NET_SETTLE_WAIT=2 LIDGUARD_NET_GONE_MIN_SEEN=1 \
   LIDGUARD_NET_MOBILE_RETURN="${MRET:-0}" LIDGUARD_NET_MOBILE_BACKOFF="${MBACK:-2,4,8}" LIDGUARD_NET_AUTOJOIN_WAIT=2 LIDGUARD_NET_SCAN_EVERY=1 \
   LIDGUARD_NET_JOIN_QUIET_MS="${QUIET_MS:-0}" \
-  LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" \
+  LIDGUARD_NET_MIN_DWELL="${DWELL:-0}" LIDGUARD_NET_UPGRADE_BACKOFF="${UPBACK:-60}" LIDGUARD_NET_UPGRADE_FAST_RETRY="${FASTRETRY:-2}" \
   LIDGUARD_NET_BACKOFF="${BACKOFF:-1,1,1}" LIDGUARD_NET_COOLDOWN="${COOLDOWN:-30}" \
   "$BIN" --net "$@"
 }
@@ -100,7 +109,7 @@ air() { : >"$TMP/scan"; while [ $# -gt 0 ]; do printf '%s\t%s\n' "$1" "$2" >>"$T
 offline() { echo down >"$TMP/http"; echo "" >"$TMP/sig"; }
 reset() {
   [ -n "$W" ] && { kill "$W" 2>/dev/null; wait "$W" 2>/dev/null || true; W=""; }
-  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/named" "$TMP/appears" "$TMP/flaky" "$TMP/lies" "$TMP/speed" "$TMP/link" "$TMP/link-on-scan" "$TMP/secondary" "$TMP/probes"
+  rm -f "$TMP"/net.* "$TMP"/net_* "$TMP/autojoin" "$TMP/dead" "$TMP/instant" "$TMP/named" "$TMP/appears" "$TMP/flaky" "$TMP/lies" "$TMP/once" "$TMP/once-missing" "$TMP/always" "$TMP/speed" "$TMP/link" "$TMP/link-on-scan" "$TMP/secondary" "$TMP/probes"
   printf '%s\n' "$HOTSPOT" >"$TMP/net_hotspot_ssid"
   : >"$TMP/ns.log"
   echo "Wi-Fi Power (en0): On" >"$TMP/power"
@@ -907,5 +916,48 @@ wait_for 'grep -qs "offline attempt=4 lid=" "$TMP/net.log"' || fail "missing fou
 [ "$(grep -c "transient -3900 on previous working" "$TMP/net.log")" = 1 ] || fail "retry was not consumed"
 stop_keeper
 rm "$TMP/transient"
+
+# 51) a passing macOS error (-3900) on the strong top-ranked Wi-Fi: back on the
+#     hotspot, then try again after the short pause, ignoring the minimum stay
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -45; echo Office >"$TMP/once"
+DWELL=60 UPBACK=120 keeper
+wait_for '[ "$(joins)" -ge 2 ] && [ "$(last_join)" = Office ]' || fail "no quick retry: $(joined | tr '\n' '|')"
+[ "$(joined | head -1)" = Office ] || fail "first join was not Office"
+grep -q "transient join error on Office: retry 1/2 in 2s" "$TMP/net.log" || fail "retry not logged"
+grep -q "upgrade to Office failed" "$TMP/net.log" && fail "charged the long backoff for a passing error"
+net status | grep -q "ssid=Office" || fail "not on Office"
+stop_keeper
+
+# 52) "Could not find network" (stale scan) is the same kind of passing error
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -45; echo Office >"$TMP/once-missing"
+DWELL=60 UPBACK=120 keeper
+wait_for '[ "$(joins)" -ge 2 ] && [ "$(last_join)" = Office ]' || fail "stale-scan error not retried quickly: $(joined | tr '\n' '|')"
+net status | grep -q "ssid=Office" || fail "not on Office"
+stop_keeper
+
+# 53) it never turns into a loop: two quick retries, then the normal long backoff
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -45; echo Office >"$TMP/always"
+UPBACK=60 keeper
+wait_for 'grep -qs "upgrade to Office failed; not again for 60s" "$TMP/net.log"' || fail "never fell back to the long backoff"
+[ "$(joined | grep -c '^Office$')" = 3 ] || fail "wrong number of tries: $(joined | tr '\n' '|')"
+grep -q "retry 2/2" "$TMP/net.log" || fail "second quick retry missing"
+n=$(joins); sleep 5
+[ "$(joins)" = "$n" ] || fail "kept retrying during the long backoff"
+stop_keeper
+
+# 54) a fair (not strong) signal gets no quick retry
+reset
+net rank set Office "$HOTSPOT" >/dev/null
+air "$HOTSPOT" -50 Office -70; echo Office >"$TMP/once"
+UPBACK=60 keeper
+wait_for 'grep -qs "upgrade to Office failed; not again for 60s" "$TMP/net.log"' || fail "fair signal: no normal backoff"
+grep -q "transient join error" "$TMP/net.log" && fail "quick retry on a fair signal"
+stop_keeper
 
 echo "net tests passed"

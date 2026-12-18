@@ -985,7 +985,12 @@ enum NetGuard {
 
     /// Join one saved network, then wait for the internet.
     /// In offline recovery any working connection ends the search.
+    /// Set by the last `join`: macOS reported a passing error (-3900, tmpErr, or a
+    /// stale scan that "could not find" a network that is right there).
+    static var lastJoinTransient = false
+
     static func join(_ ssid: String, dev: String, reason: String, recovery: Recovery? = nil) -> Bool {
+        lastJoinTransient = false
         if recovery?.onlineBeforeJoin() == true {
             log("online before trying \(ssid): stopping")
             return true
@@ -1001,6 +1006,7 @@ enum NetGuard {
         let failed = rc != 0 || out.range(of: #"(?i)could not|failed|error|not find"#, options: .regularExpression) != nil
         log("join ssid=\(ssid) reason=\(reason) rc=\(rc)\(out.isEmpty ? "" : " out=\(out)")")
         if failed {
+            lastJoinTransient = out.range(of: #"(?i)-3900|tmpErr|could not find network"#, options: .regularExpression) != nil
             // The command can report an error (-3900 when macOS auto-join runs at
             // the same time) while the Mac does end up on `ssid`. Look before
             // trying again: a second attempt would drop a good connection.
@@ -1257,6 +1263,9 @@ final class NetKeeper {
         let minDwell = g.intEnv("LIDGUARD_NET_MIN_DWELL", 90)
         let upgradeBackoff = g.listEnv("LIDGUARD_NET_UPGRADE_BACKOFF", [120, 240, 360])
         let upgradeHits = max(1, g.intEnv("LIDGUARD_NET_UPGRADE_HITS", 3))
+        // A passing macOS join error on a strong, fixed Wi-Fi is retried soon, not after the long backoff.
+        let fastRetryDelay = max(1, g.intEnv("LIDGUARD_NET_UPGRADE_FAST_RETRY", 10))
+        let fastRetryMax = max(0, g.intEnv("LIDGUARD_NET_UPGRADE_FAST_MAX", 2))
         let flapLimit = max(1, g.intEnv("LIDGUARD_NET_FLAP_LIMIT", 4))
         let flapWindow = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_WINDOW", 600))
         let flapFreeze = TimeInterval(g.intEnv("LIDGUARD_NET_FLAP_FREEZE", 180))
@@ -1274,6 +1283,7 @@ final class NetKeeper {
         let mobileReturn = TimeInterval(g.intEnv("LIDGUARD_NET_MOBILE_RETURN", 150))
         var blockedUntil: [String: Date] = [:]
         var upgradeFails: [String: Int] = [:]
+        var fastRetries: [String: Int] = [:]
         var lastLine = ""
         var lastSSID: String?
         var previousNetworkAt = ProcessInfo.processInfo.systemUptime
@@ -1572,6 +1582,8 @@ final class NetKeeper {
                             // command on a working fallback or charge upgrade backoff.
                             let useSettings = target == g.hotspotSSID && InstantHotspot.enabled
                             var attempted = false
+                            var transientFail = false
+                            let strongSignal = (air[target] ?? Int.min) >= g.upgradeStrongRSSI
                             let from = s.ssid
                             let ran = withOpLock {
                                 guard let dev = g.wifiDevice() else { return }
@@ -1605,6 +1617,7 @@ final class NetKeeper {
                                 g.log("upgrade \(from ?? "?")(rank \(s.rank.map { "\($0 + 1)" } ?? "-")) -> \(target)(rank \((ranking.firstIndex(of: target) ?? 0) + 1))")
                                 let recovery = g.Recovery(dev)
                                 moved = g.join(target, dev: dev, reason: "upgrade")
+                                let transientNow = g.lastJoinTransient
                                 let now = g.snapshot()
                                 if !moved && now.online && now.ssid == target && g.mobileAllowed(target) {
                                     moved = true
@@ -1612,6 +1625,9 @@ final class NetKeeper {
                                     // Online somewhere (macOS chose): keep it; ranking
                                     // moves on from there, without cutting it now.
                                     g.log("upgrade to \(target) not confirmed, but online on \(now.ssid ?? "?"): no rollback")
+                                    // Still where we started: asking again soon is as safe as after a rollback.
+                                    // On a third network macOS chose, keep the long backoff.
+                                    if now.ssid == from { transientFail = transientNow }
                                 } else if !moved {
                                     // macOS may have picked a third network after an error.
                                     // Leave time for DHCP and DNS before rolling back.
@@ -1620,6 +1636,7 @@ final class NetKeeper {
                                                recovery: now.ssid == target ? nil : recovery)
                                     } ?? false
                                     if !back { _ = g.switchTo(.auto, ssid: nil, reason: "upgrade-rollback") }
+                                    transientFail = transientNow
                                 }
                             }
                             if ran && !attempted {
@@ -1627,9 +1644,21 @@ final class NetKeeper {
                             } else if ran {
                                 lastSwitch = Date(); lastLine = ""; wait = 1
                                 candidate = nil; candidateHits = 0
+                                let tries = fastRetries[target] ?? 0
                                 if moved {
                                     upgradeFails[target] = nil
+                                    fastRetries[target] = nil
+                                } else if transientFail && strongSignal && !g.isMobile(target) && target != g.hotspotSSID
+                                            && tries < fastRetryMax {
+                                    // The attempt moved nobody (we are back where we were), so the
+                                    // minimum stay does not apply; ask again after a short pause.
+                                    fastRetries[target] = tries + 1
+                                    blockedUntil[target] = Date().addingTimeInterval(TimeInterval(fastRetryDelay))
+                                    lastSwitch = Date().addingTimeInterval(-TimeInterval(minDwell))
+                                    lastScan = Date().addingTimeInterval(-TimeInterval(scanEvery) + TimeInterval(fastRetryDelay))
+                                    g.log("transient join error on \(target): retry \(tries + 1)/\(fastRetryMax) in \(fastRetryDelay)s")
                                 } else {
+                                    fastRetries[target] = nil
                                     let n = (upgradeFails[target] ?? 0) + 1
                                     upgradeFails[target] = n
                                     let w = upgradeBackoff[min(n - 1, upgradeBackoff.count - 1)]
