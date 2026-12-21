@@ -238,13 +238,18 @@ grep -q "battery-low" "$log" && fail "battery-low while charging"
 grep -q "revert: closed-idle" "$log"
 echo "ok low battery ignored while charging"
 
-# 21) --closed-unlimited without --ac-only is refused
+# 21) 1.9.7: --closed-unlimited without --ac-only is allowed and keeps
+#     running on battery (low battery and heat limits still end it).
 reset
-rc=0
-run_wd --gen 1 --closed-until 0 --closed-unlimited 2>/dev/null || rc=$?
-[ "$rc" -eq 2 ] || fail "closed-unlimited without ac-only exited $rc"
-grep -q "disablesleep 1" "$TMP/pmset.log" && fail "armed without ac-only"
-echo "ok closed-unlimited needs ac-only"
+LIDGUARD_FAKE_POWER=battery FAKE_CLAMSHELL=Yes run_wd --gen 1 --closed-until 0 --closed-unlimited &
+WD=$!
+sleep 2.5
+kill -0 $WD || fail "unlimited without ac-only exited on battery"
+grep -q "disablesleep 1" "$TMP/pmset.log" || fail "not armed without ac-only"
+grep -q "sleepnow" "$TMP/pmset.log" && fail "slept on battery without ac-only"
+touch "$TMP/lidguard_stop"
+wait $WD || true
+echo "ok closed-unlimited without ac-only keeps running on battery"
 
 # 22) --closed-unlimited --ac-only keeps running with no deadline until 해제
 reset
