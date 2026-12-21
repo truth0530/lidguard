@@ -277,12 +277,12 @@ net status | grep -q "ssid=$HOTSPOT"
 # 15b) Prefer an explicit local name. Infer a legacy name only if unique.
 reset
 rm "$TMP/net_hotspot_ssid"
-net rank | grep -qx '1. iPhone'
+[ -z "$(net rank)" ] || fail "ranking has a default name"
 router_of "$HOTSPOT" >"$TMP/net_known_routers"
 net rank | grep -qx "1. $HOTSPOT"
 router_of Home >>"$TMP/net_known_routers"
 printf '%s\tHome\n' "$(router_of Home)" >>"$TMP/net_routers"
-net rank | grep -qx '1. iPhone'
+[ -z "$(net rank)" ] || fail "ranking has a default name"
 echo 'Custom Phone' >"$TMP/net_hotspot_ssid"
 net rank | grep -qx '1. Custom Phone'
 

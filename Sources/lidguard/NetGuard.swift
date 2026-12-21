@@ -7,7 +7,7 @@
 // reach the Mac to reconnect it, and when the user arrives at home or the
 // office the phone hotspot should be let go. So, with no human and no prompts:
 //   1. The user ranks saved networks (net_ranking, one SSID per line, best
-//      first; default: the iPhone hotspot only).
+//      first; default: empty; register your phone with `--net phone <name>`).
 //   2. Always sit on the highest-ranked network on the air. While online on a
 //      lower one, move up when a higher one has been seen in two scans in a
 //      row, the current network has been held for a while, and that target
@@ -51,7 +51,8 @@ enum NetGuard {
             let names = Set(old.split(separator: "\n").compactMap { learned[$0.lowercased()] })
             if names.count == 1, let name = names.first { return name }
         }
-        return "iPhone"
+        // No personal default: each user registers their own phone.
+        return ""
     }()
     /// Weaker than this, a higher-ranked network is not worth leaving a
     /// working connection for.
@@ -186,6 +187,17 @@ enum NetGuard {
             }
             for (i, n) in ranking().enumerated() { print("\(i + 1). \(n)") }
             return 0
+        case "phone":
+            // Register this Mac's own phone hotspot name (no default is shipped).
+            if args.count > 1 {
+                let name = args[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty, !name.contains(where: { $0.isNewline }) else { print("phone-failed: 이름이 올바르지 않습니다"); return 1 }
+                ensureDir()
+                try? (name + "\n").write(toFile: dir + "/net_hotspot_ssid", atomically: true, encoding: .utf8)
+                log("phone hotspot name registered (restart the app to apply)")
+            }
+            print(hotspotSSID.isEmpty ? "(등록 안 됨)" : hotspotSSID)
+            return 0
         case "mobile":
             // Networks that travel with you (train Wi-Fi): leave fast, return slow.
             if args.count > 1 && args[1] == "set" {
@@ -199,6 +211,7 @@ enum NetGuard {
             // Record the current router as this SSID (default: the hotspot).
             let s = snapshot()
             let name = args.count > 1 ? args[1] : hotspotSSID
+            guard !name.isEmpty else { print("learn-failed: 핫스팟 이름이 아직 등록되지 않았습니다 (--net phone <이름>)"); return 1 }
             guard s.onWifi, let r = s.router else {
                 print("learn-failed: Wi-Fi가 기본 경로가 아니거나 라우터 주소가 없습니다")
                 return 1
@@ -235,7 +248,7 @@ enum NetGuard {
     // MARK: ranking, routers, pin
 
     static func ranking() -> [String] {
-        guard let s = try? String(contentsOfFile: rankingPath, encoding: .utf8) else { return [hotspotSSID] }
+        guard let s = try? String(contentsOfFile: rankingPath, encoding: .utf8) else { return hotspotSSID.isEmpty ? [] : [hotspotSSID] }
         return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
     }
 
@@ -355,7 +368,7 @@ enum NetGuard {
         var map = learnedRouterMap()
         // 1.9.0/1.9.1 recorded only the hotspot's routers.
         if let s = try? String(contentsOfFile: legacyKnownPath, encoding: .utf8) {
-            for r in s.split(separator: "\n") where map[String(r).lowercased()] == nil {
+            for r in s.split(separator: "\n") where !hotspotSSID.isEmpty && map[String(r).lowercased()] == nil {
                 map[String(r).lowercased()] = hotspotSSID
             }
         }
@@ -763,8 +776,8 @@ enum NetGuard {
         switch mode {
         case .hotspot:
             // Asked for by name: try it even if no scan sees it.
-            list = [hotspotSSID]
-            _ = reachable(hotspotSSID, ranked: true)
+            list = hotspotSSID.isEmpty ? [] : [hotspotSSID]
+            if !hotspotSSID.isEmpty { _ = reachable(hotspotSSID, ranked: true) }
         case .wifi:
             if let want = ssid {
                 list = saved.contains(want) && reachable(want, ranked: true) ? [want] : []
