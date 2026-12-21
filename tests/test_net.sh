@@ -136,6 +136,16 @@ net rank | grep -qx "1. $HOTSPOT"
 # 2) ranking: saved networks only
 net rank set Home Office "$HOTSPOT" | tr '\n' '|' | grep -q "1. Home|2. Office|3. $HOTSPOT|"
 { net rank set SomeoneElse || true; } | grep -q '^rank-failed'
+
+# Taking a Wi-Fi off the ranking also stops it being tried as a fallback,
+# and putting it back allows it again.
+rm -f "$TMP/net_no_fallback"
+net rank set Home Office "$HOTSPOT" >/dev/null
+net rank set Home "$HOTSPOT" >/dev/null
+grep -qx Office "$TMP/net_no_fallback" || fail "removed Wi-Fi not excluded from fallback"
+if grep -qx "$HOTSPOT" "$TMP/net_no_fallback"; then fail "hotspot excluded"; fi
+net rank set Home Office "$HOTSPOT" >/dev/null
+if grep -qx Office "$TMP/net_no_fallback" 2>/dev/null; then fail "re-added Wi-Fi still excluded"; fi
 net rank | head -1 | grep -qx "1. Home"
 
 # 3) keeper on the hotspot (rank 3); Office (rank 2) on the air: moves up and lets the hotspot go

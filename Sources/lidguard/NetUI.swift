@@ -44,10 +44,11 @@ extension AppDelegate {
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         netStatusLabel = status
 
-        let warning = NSTextField(labelWithString: "")
+        let warning = LinkLabel(labelWithString: "")
         warning.font = .systemFont(ofSize: 11, weight: .semibold)
         warning.textColor = .systemOrange
         warning.isHidden = true
+        warning.onClick = { [weak self] in self?.warningClicked() }
         netWarningLabel = warning
         let card = NSStackView(views: [header, status, warning])
         card.orientation = .vertical
@@ -308,7 +309,9 @@ final class NetRankingWindowController: NSWindowController, NSTableViewDataSourc
     }
 
     private func commit(select row: Int?) {
+        let before = NetGuard.ranking()
         NetGuard.saveRanking(list)
+        NetGuard.syncFallbackExclusion(old: before, new: list)
         NetGuard.log("ranking set (panel): " + list.joined(separator: " > "))
         table.reloadData()
         if let row, row >= 0, row < list.count { table.selectRowIndexes([row], byExtendingSelection: false) }

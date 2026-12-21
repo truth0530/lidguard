@@ -179,7 +179,9 @@ enum NetGuard {
                     print("rank-failed: 저장되지 않은 네트워크 \(unsaved.joined(separator: ", "))")
                     return 1
                 }
+                let before = ranking()
                 saveRanking(list)
+                syncFallbackExclusion(old: before, new: list)
                 log("ranking set: " + list.joined(separator: " > "))
             }
             for (i, n) in ranking().enumerated() { print("\(i + 1). \(n)") }
@@ -235,6 +237,29 @@ enum NetGuard {
     static func ranking() -> [String] {
         guard let s = try? String(contentsOfFile: rankingPath, encoding: .utf8) else { return [hotspotSSID] }
         return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    }
+
+    /// Wi-Fi that was taken off the ranking must not come back as a fallback.
+    static var noFallbackPath: String { dir + "/net_no_fallback" }
+    static func noFallbackList() -> [String] {
+        guard let s = try? String(contentsOfFile: noFallbackPath, encoding: .utf8) else { return [] }
+        return s.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    }
+    /// Keep the exclusion file in step with a ranking change: names that left
+    /// the ranking are excluded, names that joined it are allowed again.
+    static func syncFallbackExclusion(old: [String], new: [String]) {
+        let removed = old.filter { !new.contains($0) && $0 != hotspotSSID }
+        let added = new.filter { !old.contains($0) }
+        guard !removed.isEmpty || !added.isEmpty else { return }
+        var list = noFallbackList()
+        for n in removed where !list.contains(n) {
+            list.append(n)
+            log("fallback excluded (left the ranking): \(n)")
+        }
+        list.removeAll { added.contains($0) }
+        ensureDir()
+        try? (list.joined(separator: "\n") + (list.isEmpty ? "" : "\n"))
+            .write(toFile: noFallbackPath, atomically: true, encoding: .utf8)
     }
 
     static func saveRanking(_ list: [String]) {
@@ -750,8 +775,7 @@ enum NetGuard {
         case .auto:
             // Do not spend minutes going through saved public Wi-Fi while
             // the phone becomes available. Exclusions affect only fallbacks.
-            let excluded = (try? String(contentsOfFile: dir + "/net_no_fallback", encoding: .utf8)) ?? ""
-            let skip = Set(excluded.split(separator: "\n").map(String.init))
+            let skip = Set(noFallbackList())
             let now = Date()
             let fallback = saved.filter {
                 !ranked.contains($0) && $0 != hotspotSSID && !skip.contains($0)
@@ -1031,7 +1055,10 @@ enum NetGuard {
             }
         }
         lastKeeperJoin = (ssid, Date())
-        let wait = intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
+        // A phone hotspot often needs longer than a normal Wi-Fi to get internet
+        // after the join (cellular wake-up), so do not give up on it at 20 s.
+        let wait = ssid == hotspotSSID ? intEnv("LIDGUARD_NET_HOTSPOT_JOIN_WAIT", 45)
+                                       : intEnv("LIDGUARD_NET_JOIN_WAIT", 20)
         var waited = 0
         while waited <= wait {
             if internetOK() {

@@ -85,10 +85,6 @@ enum Watchdog {
             FileHandle.standardError.write("--request-dir and --request-uid go together\n".data(using: .utf8)!)
             return nil
         }
-        if options.closedUnlimited, !options.acOnly {
-            FileHandle.standardError.write("--closed-unlimited requires --ac-only\n".data(using: .utf8)!)
-            return nil
-        }
         return options
     }
 
@@ -156,6 +152,9 @@ struct WatchdogLoop {
     var guiMissingSince: Int?
     var lidUnknownLogged = false
     var pausedForBattery = false
+    /// Since when the lid has been closed on battery with thermal fair or worse.
+    var fairSince: Int? = nil
+    static var fairLimitSeconds: Int { Int(ProcessInfo.processInfo.environment["LIDGUARD_FAIR_LIMIT"] ?? "") ?? 3600 }
 
     init(options: WatchdogOptions) {
         self.options = options
@@ -217,7 +216,7 @@ struct WatchdogLoop {
     /// Timed closed-lid stays awake on battery so Wi-Fi survives the lid closing.
     /// Unlimited mode still stops on battery.
     func holdsClosedSleep(onAC: Bool) -> Bool {
-        options.closedUnlimited ? onAC : true
+        (options.closedUnlimited && options.acOnly) ? onAC : true
     }
 
     /// Seconds to sleep: one poll, or less so the deadline is hit exactly.
@@ -333,6 +332,17 @@ struct WatchdogLoop {
                 revert("battery-low \(batteryPercent() ?? -1)%")
                 return 0
             }
+            // Lid closed, on battery, warm for an hour: a bag is cooking the Mac. Let it sleep.
+            if readLidState() == .closed, !onACPower(), thermalFairOrWorse() {
+                let since = fairSince ?? now
+                fairSince = since
+                if now - since >= WatchdogLoop.fairLimitSeconds {
+                    revert("thermal-fair-\(WatchdogLoop.fairLimitSeconds / 60)m \(thermalLabel())")
+                    return 0
+                }
+            } else {
+                fairSince = nil
+            }
             if let gui = options.guiPid {
                 if pidAlive(gui) {
                     guiMissingSince = nil
@@ -367,7 +377,8 @@ struct WatchdogLoop {
             }
             // 무한만 배터리에서 잠자기를 돌려준다. 시간을 정한 닫힘 유지는
             // 배터리에서도 disablesleep을 유지해 핫스팟이 뚜껑을 닫아도 남는다.
-            if options.closedUnlimited, !onACPower() {
+            // 1.9.7: unlimited without --ac-only keeps running on battery (5% -> 10% and heat limits still end it).
+            if options.closedUnlimited, options.acOnly, !onACPower() {
                 if !pausedForBattery {
                     pausedForBattery = true
                     log("power battery — pause")

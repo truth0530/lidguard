@@ -22,9 +22,10 @@ struct KeeperHealth: Equatable {
         } else if running != installedBuild {
             parts.append("설치본 변경 · 앱 재실행 필요")
         }
-        if enabled && !trusted { parts.append("핫스팟 손쉬운 사용 권한 필요") }
+        if enabled && !trusted { parts.append("핫스팟 손쉬운 사용 권한 필요 · 여기를 눌러 설정 열기") }
         return parts.joined(separator: " / ")
     }
+    var needsAccessibility: Bool { enabled && !trusted }
     var diagnostic: String {
         "keeper health pid=\(getpid()) running=\(running ?? "unknown") installed=\(installedBuild ?? "unknown") instant=\(enabled) accessibility=\(trusted) warning=\(warning.isEmpty ? "none" : warning)"
     }

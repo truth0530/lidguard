@@ -1,7 +1,6 @@
 #!/bin/bash
 # Commit the current work and replace the installed copies on this Mac with
-# the dist/ build. Old copies go to dist/old-installs/ (Terminal may not be
-# allowed to write to ~/.Trash). Push and release are separate.
+# the dist/ build. Old copies are deleted afterwards by scripts/cleanup-old-versions.sh. Push and release are separate.
 # Usage: bash scripts/install-local.sh ["commit message"]
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -27,6 +26,10 @@ SOURCE="$(version_of Info.plist)"
 [ -n "$BUILT" ] || die "빌드 버전을 읽지 못했습니다"
 [ "$BUILT" = "$SOURCE" ] || die "빌드($BUILT)와 Info.plist($SOURCE) 버전이 다릅니다. bash scripts/build.sh 로 다시 빌드해 주세요"
 codesign --verify --deep --strict "$APP" || die "빌드 서명 확인 실패"
+# Ad hoc builds lose the Accessibility permission on every update.
+if codesign -dv "$APP" 2>&1 | grep -q "Signature=adhoc" && [ "${ALLOW_ADHOC:-0}" != 1 ]; then
+  die "임시 서명 빌드입니다. 업데이트마다 손쉬운 사용 권한이 풀립니다. bash scripts/local-build.sh 로 다시 빌드해 주세요"
+fi
 echo "빌드 버전 $BUILT"
 
 step "커밋"
@@ -54,5 +57,7 @@ for D in "${TARGETS[@]}"; do
   codesign --verify --deep --strict "$D" || die "설치본 서명 확인 실패: $D"
   echo "설치 완료: v$(version_of "$D/Contents/Info.plist")  $D"
 done
-[ -d "$BACKUP" ] && echo "이전 앱 보관: $PWD/$BACKUP (확인 후 지워도 됩니다)"
+# Routine: after each install only the newest version stays.
+step "이전 버전 정리"
+bash scripts/cleanup-old-versions.sh || echo "정리 중 문제가 있었습니다 (설치는 완료됨)"
 echo "== 완료: push와 릴리스는 아직 하지 않았습니다"

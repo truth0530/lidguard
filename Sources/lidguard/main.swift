@@ -173,10 +173,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var rankingController: NetRankingWindowController?
     var locationManager: CLLocationManager?
     var netDown = false
-    var netWarningLabel: NSTextField?
+    var netWarningLabel: LinkLabel?
     private let launchBuild = KeeperHealth.fingerprint(Bundle.main.executableURL)
     private var installedImage = InstalledImage()
-    private var lastHealth: KeeperHealth?
+    var lastHealth: KeeperHealth?
     private var nextHealthPoll: TimeInterval = 0
     var batteryItem: NSTextField?
     var batteryDot: NSTextField?
@@ -323,6 +323,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let update = NSMenuItem(title: "업데이트 확인…", action: #selector(checkUpdatesMenu), keyEquivalent: "")
         update.target = self
         menu.addItem(update)
+        if lastHealth?.needsAccessibility == true {
+            let grant = NSMenuItem(title: "⚠︎ 핫스팟 손쉬운 사용 권한 설정…", action: #selector(openAccessibilityFromMenu), keyEquivalent: "")
+            grant.target = self
+            menu.insertItem(grant, at: 0)
+        }
         menu.addItem(.separator())
         let quit = NSMenuItem(title: isSessionActive ? "종료 (켜 둔 것도 해제)" : "종료",
                               action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -331,6 +336,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showPanelFromMenu() { showPanel() }
+
+    /// Ask macOS for the permission and open the exact pane, so one click
+    /// from the warning gets the user to the switch.
+    func openAccessibilitySettings() {
+        InstantHotspot.requestPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        checkKeeperHealth(force: true)
+    }
+
+    func warningClicked() {
+        if lastHealth?.needsAccessibility == true { openAccessibilitySettings() }
+    }
+
+    @objc private func openAccessibilityFromMenu() { openAccessibilitySettings() }
 
     /// underIcon: opened by clicking the menu bar icon, so drop down right under it.
     /// Otherwise (launch, reopen from Finder/Spotlight, menu) open at the top right of the
@@ -519,7 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return stack
         }
 
-        let startsACOnly = UserDefaults.standard.bool(forKey: acOnlyKey)
+        let startsACOnly = true   // 1.9.7: the last closed-lid choice is always 무한, no 전원 연결 시만 box
         // Each mode's own option, at the right end of that mode's header.
         // "전원 연결 시만" belongs to the closed-lid mode; locked (disabled) during a session.
         let acOnly = NSButton(checkboxWithTitle: "전원 연결 시만", target: self, action: #selector(acOnlyChanged))
@@ -580,7 +601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         closedLiveNote.isHidden = true
         self.closedLiveNote = closedLiveNote
         let closedCard = section(title: closedHint, badge: closedBadge, remain: closedRemain,
-                                 seg: closedSeg, accent: closedAccent, trailing: [acOnly, keepDisplayOnClosed])
+                                 seg: closedSeg, accent: closedAccent, trailing: [keepDisplayOnClosed])
         closedCard.addArrangedSubview(closedLiveNote)
         self.closedCard = closedCard
 
@@ -899,7 +920,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func acOnlyChanged() {
         let on = acOnlyCheck?.state == .on
         UserDefaults.standard.set(on, forKey: acOnlyKey)
-        closedSeg?.setLabel(on ? closedUnlimitedLabel : closedLongLabel, forSegment: closedLabels.count)
+        _ = on
+        closedSeg?.setLabel(closedUnlimitedLabel, forSegment: closedLabels.count)
     }
 
     @objc private func mirrorPressed() {
@@ -1057,7 +1079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let closedIdx = max(0, closedSeg?.selectedSegment ?? 3)
         let openIdx = max(0, openSeg?.selectedSegment ?? 0)
         // The last segment is 무한 (-1) with 전원 연결 시만, otherwise 6시간.
-        let acOnlyNow = acOnlyCheck?.state == .on
+        let acOnlyNow = true
         let closedSeconds = closedIdx < closedDurations.count ? closedDurations[closedIdx] : (acOnlyNow ? -1 : closedLongSeconds)
         let openSeconds = openDurations[min(openIdx, openDurations.count - 1)]
         beginSession(closedSeconds: closedSeconds, openSeconds: openSeconds)
@@ -1075,8 +1097,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A stale 해제 request must not end the session being started.
         unlink(stopPath)
         sessionStartedAt = nowEpoch()
-        sessionACOnly = acOnlyCheck?.state == .on
-        UserDefaults.standard.set(sessionACOnly, forKey: acOnlyKey)
+        sessionACOnly = false   // 1.9.7: unlimited keeps running on battery
 
         guard closedSeconds != 0 else {
             startOpen(openSeconds)
@@ -1200,7 +1221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // clamshell sleep. 무한 waits for AC power.
         let script = buildStartScript(
             exe: exe, closedUntil: until, guiPid: getpid(), acOnly: sessionACOnly,
-            unlimited: unlimited, armNow: !unlimited || onACPower(),
+            unlimited: unlimited, armNow: true,
             requestDir: requestDir, requestUid: getuid())
         let (ok, out) = adminShell("/bin/bash -c \(shellQuote(script))")
         if !ok {
