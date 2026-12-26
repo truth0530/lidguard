@@ -131,6 +131,16 @@
 - 아이콘을 우클릭하면 열기, 업데이트 확인, 종료 메뉴가 나옵니다. 종료하면 켜 둔 것도 해제됩니다.
 - 메뉴바 아이콘이 많으면 노치나 넘침(`«`) 뒤로 숨을 수 있습니다. 그때는 Finder나 Spotlight에서 앱을 다시 열면 창이 펼쳐집니다.
 
+## 지문으로 켜기 (Touch ID 또는 암호)
+
+메뉴바 아이콘 우클릭 → **지문으로 켜기 (Touch ID 또는 암호)**. 처음에는 꺼져 있습니다.
+
+- **켤 때 한 번만 관리자 암호:** 작은 관리자 도우미 `/Library/PrivilegedHelperTools/lidguard-admin`, 감시 모드 실행 파일의 root 소유 사본 `/Library/PrivilegedHelperTools/lidguard-watchdog`, 그 도우미만 암호 없이 `sudo`로 실행하게 하는 규칙 `/etc/sudoers.d/lidguard`(`visudo -c`로 확인 뒤 설치)를 둡니다.
+- **그다음부터:** "뚜껑을 닫아도 켜 두기"를 누르면 macOS 인증 창이 뜹니다. Touch ID로 하거나 `암호 사용`을 눌러 로그인 암호를 넣으면 됩니다. 해제는 인증 없이 바로 됩니다.
+- **도우미가 할 수 있는 일:** `start`(숫자와 0/1만 받는 감시 모드 시작), `stop`(lidguard 감시 프로세스만 끝내고 `disablesleep 0`), `uninstall`. 사용자와 요청 폴더는 인자가 아니라 `sudo`의 `SUDO_UID`와 디렉터리 서비스에서 정합니다.
+- **root로 도는 것은 사본:** 앱 번들은 사용자 소유라 바뀔 수 있으므로, root로 실행하는 감시 모드는 root 소유 사본입니다. 앱을 업데이트하면 사본이 달라지므로, 다음 시작 한 번은 관리자 암호를 묻고 사본과 도우미를 새로 깝니다.
+- **알아 둘 점:** Touch ID 확인은 앱이 하는 확인입니다. 같은 사용자로 도는 다른 프로그램은 인증 없이 도우미를 불러 잠자기 방지를 켜고 끌 수 있습니다. 할 수 있는 일이 잠자기 설정뿐이라 이렇게 두었습니다. 싫으면 메뉴에서 끄면 규칙과 도우미가 지워집니다(`sudo /Library/PrivilegedHelperTools/lidguard-admin uninstall`과 같음).
+
 ## 개발
 
 ```bash
