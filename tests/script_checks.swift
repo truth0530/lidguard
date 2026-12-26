@@ -50,4 +50,45 @@ for (unlimited, acOnly, arm) in [(false, false, true), (true, true, false), (fal
         check("request-dir arg intact \(tag)", argv.contains("[\(weirdDir)]"), argv)
     } else { check("watchdog line found \(tag)", false) }
 }
+
+// AdminHelper (지문으로 켜기). Never run as root: syntax, quoting, and the
+// argument checks that stop the helper before anything privileged.
+let helper = AdminHelper.helperScript()
+check("helper bash -n", run("/bin/bash", ["-n"], stdin: helper).0 == 0)
+check("helper no /tmp path", !helper.contains("/tmp"))
+let install = AdminHelper.installScript(exe: weirdExe, user: "someone")
+check("install bash -n", run("/bin/bash", ["-n"], stdin: install).0 == 0)
+check("install validates sudoers", install.contains("visudo -cqf"))
+let combined = install + "\n" + buildStartScript(exe: weirdExe, closedUntil: 1_800_000_000, guiPid: 1234,
+    acOnly: false, unlimited: false, armNow: true, requestDir: weirdDir, requestUid: 501)
+check("install+start bash -n", run("/bin/bash", ["-n"], stdin: combined).0 == 0)
+let icmd = "/usr/bin/printf %s \(shellQuote(combined))"
+let (irc, iecho) = run("/usr/bin/osascript", ["-e", "do shell script \(appleQuote(icmd))"])
+check("install osascript quoting round-trip", irc == 0 && iecho.replacingOccurrences(of: "\r", with: "\n").trimmingCharacters(in: .newlines) == combined.trimmingCharacters(in: .newlines))
+// The helper text written by printf in the install script is byte-identical.
+let hcmd = "/usr/bin/printf %s \(shellQuote(helper))"
+let (_, hecho) = run("/bin/bash", ["-c", hcmd])
+check("helper printf round-trip", hecho == helper)
+
+let tmpHelper = NSTemporaryDirectory() + "lidguard-admin-test-\(getpid())"
+try! helper.write(toFile: tmpHelper, atomically: true, encoding: .utf8)
+defer { unlink(tmpHelper) }
+func helperRC(_ args: [String], uid: String?) -> Int32 {
+    let env = uid.map { "SUDO_UID=\($0) " } ?? "SUDO_UID= "
+    return run("/bin/bash", ["-c", env + "/bin/bash " + ([tmpHelper] + args).map(shellQuote).joined(separator: " ")]).0
+}
+let me = String(getuid())
+check("helper refuses without sudo", helperRC(["stop"], uid: nil) == 2)
+check("helper refuses unknown command", helperRC(["shell"], uid: me) == 2)
+check("helper refuses bad start count", helperRC(["start", "1", "2"], uid: me) == 2)
+check("helper refuses non-numeric until", helperRC(["start", "1;id", "2", "0", "0", "1"], uid: me) == 2)
+check("helper refuses bad flag", helperRC(["start", "1", "2", "2", "0", "1"], uid: me) == 2)
+check("helper refuses bad pid", helperRC(["stop", "12 13"], uid: me) == 2)
+
+check("start args", AdminHelper.startArgs(closedUntil: 0, guiPid: 9, acOnly: true, unlimited: true, armNow: false)
+      == ["-n", AdminHelper.helperPath, "start", "0", "9", "1", "1", "0"])
+check("stop args", AdminHelper.stopArgs(pids: [5, 6]) == ["-n", AdminHelper.helperPath, "stop", "5", "6"])
+check("user name ok", AdminHelper.validUserName("sshjt7") && AdminHelper.validUserName("kim.s_1"))
+check("user name rejected", !AdminHelper.validUserName("a b") && !AdminHelper.validUserName("ALL=(ALL)")
+      && !AdminHelper.validUserName("-x") && !AdminHelper.validUserName("") && !AdminHelper.validUserName("a\nb"))
 exit(failures == 0 ? 0 : 1)

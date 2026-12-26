@@ -199,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sessionACOnly = false
     private var isStarting = false
     private var isStopping = false
+    private var touchAdminBusy = false
     private var closedUntil: Int?
     private var closedUnlimited = false
     private var openUntil: Int?
@@ -323,6 +324,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let update = NSMenuItem(title: "업데이트 확인…", action: #selector(checkUpdatesMenu), keyEquivalent: "")
         update.target = self
         menu.addItem(update)
+        let touch = NSMenuItem(title: "지문으로 켜기 (Touch ID 또는 암호)", action: #selector(toggleTouchAdmin), keyEquivalent: "")
+        touch.target = self
+        touch.state = TouchAuth.enabled ? .on : .off
+        touch.isEnabled = !touchAdminBusy && !isStarting && !isStopping
+        touch.toolTip = "켜면 관리자 암호를 한 번만 넣고, 그다음부터는 Touch ID나 로그인 암호로 '뚜껑을 닫아도 켜 두기'를 시작합니다."
+        menu.addItem(touch)
         if lastHealth?.needsAccessibility == true {
             let grant = NSMenuItem(title: "⚠︎ 핫스팟 손쉬운 사용 권한 설정…", action: #selector(openAccessibilityFromMenu), keyEquivalent: "")
             grant.target = self
@@ -352,6 +359,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openAccessibilityFromMenu() { openAccessibilitySettings() }
+
+    /// 지문으로 켜기: install the root helper (admin password once) or remove it.
+    @objc private func toggleTouchAdmin() {
+        guard !touchAdminBusy else { return }
+        let turnOn = !TouchAuth.enabled
+        guard let exe = Bundle.main.executablePath else { return }
+        let user = NSUserName()
+        if turnOn && !AdminHelper.validUserName(user) {
+            simpleAlert("지문으로 켜기를 쓸 수 없습니다", "사용자 이름(\(user))을 sudoers 규칙에 쓸 수 없습니다.")
+            return
+        }
+        touchAdminBusy = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var ok: Bool
+            var out = ""
+            if turnOn {
+                (ok, out) = adminShell("/bin/bash -c \(shellQuote(AdminHelper.installScript(exe: exe, user: user) + "\nexit 0"))")
+                ok = ok && TouchAuth.ready(exe: exe)
+            } else {
+                // Removing privileges needs no password; fall back to it if the rule is already gone.
+                ok = TouchAuth.runHelper(["-n", AdminHelper.helperPath, "uninstall"]).0
+                if !ok { (ok, out) = adminShell(AdminHelper.uninstallScript()) }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.touchAdminBusy = false
+                if ok {
+                    TouchAuth.enabled = turnOn
+                    self.infoMessage = turnOn
+                        ? "지문으로 켜기를 켰습니다 · 다음부터 Touch ID나 로그인 암호로 시작합니다"
+                        : "지문으로 켜기를 껐습니다 · 다시 관리자 암호로 시작합니다"
+                    self.infoColor = .secondaryLabelColor
+                } else {
+                    let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let canceled = trimmed.localizedCaseInsensitiveContains("User canceled") || trimmed.contains("-128")
+                    if !canceled {
+                        self.simpleAlert(turnOn ? "지문으로 켜기를 설정하지 못했습니다" : "지문으로 켜기를 해제하지 못했습니다",
+                                         trimmed.isEmpty ? "다시 시도해 주세요." : trimmed)
+                    }
+                }
+                self.updateButtons()
+                self.updateStatusVisuals()
+            }
+        }
+    }
 
     /// underIcon: opened by clicking the menu bar icon, so drop down right under it.
     /// Otherwise (launch, reopen from Finder/Spotlight, menu) open at the top right of the
@@ -1219,10 +1271,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // before the watchdog's first poll. Roll back if the watchdog never starts.
         // A timed close stays armed on battery so the hotspot is not dropped by
         // clamshell sleep. 무한 waits for AC power.
-        let script = buildStartScript(
+        // 지문으로 켜기: Touch ID or the login password, then the root helper.
+        // A missing or outdated helper falls through to the admin password
+        // once, which also refreshes the helper in the same admin shell.
+        var refreshHelper = false
+        if TouchAuth.enabled {
+            if TouchAuth.ready(exe: exe) {
+                switch TouchAuth.authenticate(reason: "뚜껑을 닫아도 잠들지 않게 하려고 합니다") {
+                case .ok:
+                    let (ok, out) = TouchAuth.runHelper(AdminHelper.startArgs(
+                        closedUntil: until, guiPid: getpid(), acOnly: sessionACOnly,
+                        unlimited: unlimited, armNow: true))
+                    if ok { return (true, "") }
+                    let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (false, trimmed.isEmpty ? "지문 도우미로 워치독을 시작하지 못했습니다" : trimmed)
+                case .canceled:
+                    return (false, "인증이 취소되었습니다")
+                case .failed(let message):
+                    return (false, message)
+                }
+            }
+            refreshHelper = AdminHelper.validUserName(NSUserName())
+        }
+        let start = buildStartScript(
             exe: exe, closedUntil: until, guiPid: getpid(), acOnly: sessionACOnly,
             unlimited: unlimited, armNow: true,
             requestDir: requestDir, requestUid: getuid())
+        let script = refreshHelper
+            ? AdminHelper.installScript(exe: exe, user: NSUserName()) + "\n" + start
+            : start
         let (ok, out) = adminShell("/bin/bash -c \(shellQuote(script))")
         if !ok {
             let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1249,8 +1326,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let stuck = [readPidFile(watchdogPidPath), readPidFile(legacyPidPath)]
             .compactMap { $0 }.filter { pidAlive($0) }
         if !stuck.isEmpty || pmsetSleepDisabled() {
-            let kills = stuck.map { "/bin/kill \($0) 2>/dev/null;" }.joined(separator: " ")
-            _ = adminShell("\(kills) /usr/bin/pmset -a disablesleep 0; exit 0")
+            // Restoring sleep needs no Touch ID: the helper only stops lidguard.
+            var done = false
+            if TouchAuth.enabled {
+                done = TouchAuth.runHelper(AdminHelper.stopArgs(pids: stuck)).0 && !pmsetSleepDisabled()
+            }
+            if !done {
+                let kills = stuck.map { "/bin/kill \($0) 2>/dev/null;" }.joined(separator: " ")
+                _ = adminShell("\(kills) /usr/bin/pmset -a disablesleep 0; exit 0")
+            }
         }
         unlink(stopPath)
         if legacy { unlink(legacyStopPath) }
